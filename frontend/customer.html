@@ -24,10 +24,13 @@ let view = 'browse';        // 'browse' | 'menu' | 'orders'
 let restaurants = [];
 let currentRestaurant = null;
 let currentMenu = [];
+let currentReviews = [];
 let cart = {};              // menu_item_id -> qty
 let orderType = 'dine_in';
+let deliveryAddress = '';
 let orders = [];
 let ordersPoll = null;
+let config = { razorpay_enabled: false, delivery_charge: 25 };
 
 function tabsHtml(){
   return `
@@ -38,6 +41,7 @@ function tabsHtml(){
 
 async function init(){
   renderTopbar('topbarContainer', tabsHtml());
+  try{ config = await getConfig(); }catch(e){ /* fall back to defaults above */ }
   await goBrowse();
 }
 
@@ -63,15 +67,18 @@ function renderBrowse(){
   }
   content.innerHTML = `
     <h2 style="margin-bottom:4px;">Campus cafes &amp; messes</h2>
-    <p style="color:var(--ink-soft); margin-bottom:22px;">Pick a place, choose dine-in or takeaway, and order ahead.</p>
+    <p style="color:var(--ink-soft); margin-bottom:22px;">Pick a place, choose dine-in, takeaway, or delivery, and order ahead.</p>
     <div class="rest-grid">
       ${restaurants.map(r => `
         <div class="card rest-card ${r.is_open ? '' : 'closed'}" onclick="openRestaurant(${r.id})">
-          <div class="top-strip"><span class="type-tag">${r.type}</span></div>
+          <div class="top-strip art-bg" style="${r.image_url ? `background-image:url('${escapeHtml(r.image_url)}');` : ''}">
+            <span class="type-tag">${r.type}</span>
+          </div>
           <div class="body">
             <h3>${escapeHtml(r.name)}</h3>
             <div class="loc">${escapeHtml(r.location || '')}</div>
-            <div class="meta">
+            <div class="rating-row">${starsHtml(r.avg_rating, r.review_count)}</div>
+            <div class="meta" style="margin-top:8px;">
               <span class="status-dot"><span class="dot"></span> ${r.is_open ? 'Open now' : 'Closed'}</span>
               <span>${r.item_count} items</span>
             </div>
@@ -89,8 +96,10 @@ async function openRestaurant(id){
     const data = await api('/api/restaurants/' + id);
     currentRestaurant = data.restaurant;
     currentMenu = data.menu;
+    currentReviews = data.reviews;
     cart = {};
     orderType = 'dine_in';
+    deliveryAddress = '';
     view = 'menu';
     renderMenu();
   }catch(err){
@@ -108,7 +117,8 @@ function renderMenu(){
       <div>
         <h2>${escapeHtml(currentRestaurant.name)}</h2>
         <p style="color:var(--ink-soft); margin-top:4px;">${escapeHtml(currentRestaurant.location||'')} · ${currentRestaurant.is_open ? 'Open now' : 'Currently closed'}</p>
-        ${currentRestaurant.description ? `<p style="color:var(--ink-soft); margin-top:6px; max-width:480px;">${escapeHtml(currentRestaurant.description)}</p>` : ''}
+        <div style="margin-top:8px;">${starsHtml(currentRestaurant.avg_rating, currentRestaurant.review_count)}</div>
+        ${currentRestaurant.description ? `<p style="color:var(--ink-soft); margin-top:8px; max-width:480px;">${escapeHtml(currentRestaurant.description)}</p>` : ''}
       </div>
     </div>
 
@@ -117,13 +127,20 @@ function renderMenu(){
         <div class="order-type-toggle">
           <button id="dineInBtn" class="${orderType==='dine_in'?'active':''}" onclick="setOrderType('dine_in')">🍽️ Dine-in</button>
           <button id="takeawayBtn" class="${orderType==='takeaway'?'active':''}" onclick="setOrderType('takeaway')">🥡 Takeaway</button>
+          <button id="deliveryBtn" class="${orderType==='delivery'?'active':''}" onclick="setOrderType('delivery')">🛵 Delivery</button>
         </div>
+        <div id="deliveryFieldWrap"></div>
 
         <div class="menu-list">
           ${cats.map(cat => `
             <div class="menu-cat">${escapeHtml(cat)}</div>
             ${currentMenu.filter(i => (i.category||'General') === cat).map(item => menuRowHtml(item)).join('')}
           `).join('')}
+        </div>
+
+        <h3 style="margin:34px 0 14px; font-size:1.15rem;">Reviews ${currentRestaurant.review_count ? `(${currentRestaurant.review_count})` : ''}</h3>
+        <div class="panel">
+          ${currentReviews.length === 0 ? `<p style="color:var(--ink-soft); font-size:0.88rem;">No reviews yet — be the first to order and leave one.</p>` : currentReviews.map(reviewCardHtml).join('')}
         </div>
       </div>
 
@@ -135,20 +152,39 @@ function renderMenu(){
       </div>
     </div>
   `;
+  renderDeliveryField();
   renderCart();
+}
+
+function reviewCardHtml(rv){
+  let stars = '';
+  for (let i=1;i<=5;i++) stars += i <= rv.rating ? '★' : '☆';
+  return `
+    <div class="review-card">
+      <div class="rhead">
+        <span class="rname">${escapeHtml(rv.customer_name)}</span>
+        <span class="rdate">${formatTime(rv.created_at)}</span>
+      </div>
+      <span class="stars">${stars}</span>
+      ${rv.comment ? `<div class="rcomment">${escapeHtml(rv.comment)}</div>` : ''}
+    </div>
+  `;
 }
 
 function menuRowHtml(item){
   const qty = cart[item.id] || 0;
   return `
     <div class="menu-row">
-      <div class="info">
-        <div class="name-row">
-          <span class="veg-dot ${item.veg ? '' : 'nonveg'}"></span>
-          <strong>${escapeHtml(item.name)}</strong>
+      <div class="menu-row-inner">
+        ${item.image_url ? `<img class="thumb" src="${escapeHtml(item.image_url)}" alt="">` : ''}
+        <div class="info">
+          <div class="name-row">
+            <span class="veg-dot ${item.veg ? '' : 'nonveg'}"></span>
+            <strong>${escapeHtml(item.name)}</strong>
+          </div>
+          <div class="price">${formatMoney(item.price)}</div>
+          ${!item.available ? '<div class="unavailable-tag">Currently unavailable</div>' : ''}
         </div>
-        <div class="price">${formatMoney(item.price)}</div>
-        ${!item.available ? '<div class="unavailable-tag">Currently unavailable</div>' : ''}
       </div>
       ${item.available ? `
         <div class="qty-control">
@@ -165,6 +201,22 @@ function setOrderType(t){
   orderType = t;
   document.getElementById('dineInBtn').classList.toggle('active', t==='dine_in');
   document.getElementById('takeawayBtn').classList.toggle('active', t==='takeaway');
+  document.getElementById('deliveryBtn').classList.toggle('active', t==='delivery');
+  renderDeliveryField();
+  renderCart();
+}
+
+function renderDeliveryField(){
+  const wrap = document.getElementById('deliveryFieldWrap');
+  if (orderType !== 'delivery'){ wrap.innerHTML = ''; return; }
+  wrap.innerHTML = `
+    <div class="field delivery-field">
+      <label for="deliveryAddr">Deliver to (hostel / room / building)</label>
+      <input type="text" id="deliveryAddr" placeholder="e.g. Hostel B, Room 214" value="${escapeHtml(deliveryAddress)}">
+      <div class="hint">A ${formatMoney(config.delivery_charge)} delivery charge applies.</div>
+    </div>
+  `;
+  document.getElementById('deliveryAddr').addEventListener('input', (e) => { deliveryAddress = e.target.value; });
 }
 
 function changeQty(itemId, delta){
@@ -181,19 +233,24 @@ function renderCart(){
     cartBody.innerHTML = `<div class="cart-empty">Your cart is empty — add items from the menu.</div>`;
     return;
   }
-  let total = 0;
+  let itemsTotal = 0;
   const rows = entries.map(([id, qty]) => {
     const item = currentMenu.find(i => i.id == id);
     const lineTotal = item.price * qty;
-    total += lineTotal;
+    itemsTotal += lineTotal;
     return `<div class="cart-item"><span>${qty}× ${escapeHtml(item.name)}</span><span>${formatMoney(lineTotal)}</span></div>`;
   }).join('');
 
+  const deliveryCharge = orderType === 'delivery' ? config.delivery_charge : 0;
+  const total = itemsTotal + deliveryCharge;
+  const typeLabel = orderType === 'dine_in' ? 'dine-in' : orderType === 'takeaway' ? 'takeaway' : 'delivery';
+
   cartBody.innerHTML = `
     ${rows}
+    ${deliveryCharge > 0 ? `<div class="cart-item"><span>Delivery charge</span><span>${formatMoney(deliveryCharge)}</span></div>` : ''}
     <div class="cart-total"><span>Total</span><span>${formatMoney(total)}</span></div>
     <button class="btn full" style="margin-top:16px;" onclick="placeOrder()">
-      Place ${orderType === 'dine_in' ? 'dine-in' : 'takeaway'} order
+      Place ${typeLabel} order
     </button>
   `;
 }
@@ -201,18 +258,81 @@ function renderCart(){
 async function placeOrder(){
   const items = Object.entries(cart).map(([menu_item_id, qty]) => ({ menu_item_id: Number(menu_item_id), qty }));
   if (items.length === 0) return;
+  if (orderType === 'delivery' && !deliveryAddress.trim()){
+    showToast('Enter a delivery address first');
+    return;
+  }
   try{
-    await api('/api/orders', { method:'POST', body:{
+    const data = await api('/api/orders', { method:'POST', body:{
       restaurant_id: currentRestaurant.id,
       order_type: orderType,
+      delivery_address: deliveryAddress,
       items
     }});
-    showToast('Order placed!');
     cart = {};
+
+    if (data.razorpay){
+      await payForOrder(data.order, data.razorpay);
+    } else {
+      showToast('Order placed!');
+    }
     goOrders();
   }catch(err){
     showToast(err.message);
   }
+}
+
+async function payForOrder(order, razorpayInfo){
+  try{
+    await loadRazorpayScript();
+  }catch(err){
+    showToast('Order placed — payment checkout could not load, you can pay at the counter.');
+    return;
+  }
+  return new Promise((resolve) => {
+    const rzp = new Razorpay({
+      key: razorpayInfo.key_id,
+      amount: razorpayInfo.amount,
+      currency: razorpayInfo.currency,
+      name: 'Campus Eats',
+      description: `Order #${order.id} — ${order.restaurant_name}`,
+      order_id: razorpayInfo.razorpay_order_id,
+      handler: async function(response){
+        try{
+          await api(`/api/orders/${order.id}/verify-payment`, { method:'POST', body:{
+            razorpay_order_id: response.razorpay_order_id,
+            razorpay_payment_id: response.razorpay_payment_id,
+            razorpay_signature: response.razorpay_signature
+          }});
+          showToast('Payment successful!');
+        }catch(err){
+          showToast('Payment could not be verified: ' + err.message);
+        }
+        refreshOrders();
+        resolve();
+      },
+      modal: {
+        ondismiss: function(){
+          showToast('Order placed — payment not completed. You can retry from My Orders.');
+          resolve();
+        }
+      },
+      theme: { color: '#1F2A44' }
+    });
+    rzp.open();
+  });
+}
+
+async function retryPayment(orderId){
+  const order = orders.find(o => o.id === orderId);
+  if (!order || !order.razorpay_order_id) return;
+  await payForOrder(order, {
+    key_id: config.razorpay_key_id,
+    razorpay_order_id: order.razorpay_order_id,
+    amount: Math.round(order.total * 100),
+    currency: 'INR'
+  });
+  refreshOrders();
 }
 
 async function goOrders(){
@@ -243,25 +363,90 @@ function renderOrders(){
   }
   content.innerHTML = `
     <h2 style="margin-bottom:18px;">My orders</h2>
-    ${orders.map(o => `
-      <div class="panel order-card">
-        <div class="top-row">
-          <div>
-            <div class="oid mono">ORDER #${o.id}</div>
-            <h4>${escapeHtml(o.restaurant_name)}</h4>
-            <div class="sub">${o.order_type === 'dine_in' ? 'Dine-in' : 'Takeaway'} · ${formatTime(o.created_at)}</div>
-          </div>
-          <span class="status-pill status-${o.status}">${o.status.replace('_',' ')}</span>
-        </div>
-        <div class="order-items">
-          ${o.items.map(i => `${i.qty}× ${escapeHtml(i.name)}`).join(' · ')}
-        </div>
-        <div class="cart-total" style="border-top:none; padding-top:0;">
-          <span>Total</span><span>${formatMoney(o.total)}</span>
-        </div>
-      </div>
-    `).join('')}
+    ${orders.map(orderCardHtml).join('')}
   `;
+
+  orders.forEach(o => {
+    if (o.status === 'completed' && !o.review){
+      const form = document.getElementById(`reviewForm${o.id}`);
+      if (form) wireReviewForm(o.id);
+    }
+  });
+}
+
+function orderCardHtml(o){
+  const typeLabel = o.order_type === 'dine_in' ? 'Dine-in' : o.order_type === 'takeaway' ? 'Takeaway' : 'Delivery';
+  const canPay = config.razorpay_enabled && o.payment_status === 'unpaid' && o.razorpay_order_id && !['cancelled'].includes(o.status);
+
+  return `
+    <div class="panel order-card">
+      <div class="top-row">
+        <div>
+          <div class="oid mono">ORDER #${o.id}</div>
+          <h4>${escapeHtml(o.restaurant_name)}</h4>
+          <div class="sub">${typeLabel} · ${formatTime(o.created_at)}${o.delivery_address ? ` · ${escapeHtml(o.delivery_address)}` : ''}</div>
+        </div>
+        <span class="status-pill status-${o.status}">${o.status.replace('_',' ')}</span>
+      </div>
+      <div class="order-items">
+        ${o.items.map(i => `${i.qty}× ${escapeHtml(i.name)}`).join(' · ')}
+      </div>
+      <div class="cart-total" style="border-top:none; padding-top:0; align-items:center;">
+        <span>Total ${o.delivery_charge > 0 ? `(incl. ${formatMoney(o.delivery_charge)} delivery)` : ''}</span>
+        <span style="display:flex; align-items:center; gap:10px;">
+          ${formatMoney(o.total)}
+          <span class="pay-badge pay-${o.payment_status}">${o.payment_status}</span>
+        </span>
+      </div>
+      ${canPay ? `<div class="order-actions"><button class="btn small" onclick="retryPayment(${o.id})">Pay now</button></div>` : ''}
+
+      ${o.status === 'completed' ? (o.review ? `
+        <div class="review-form" style="margin-top:14px;">
+          <div class="stars">${'★'.repeat(o.review.rating)}${'☆'.repeat(5-o.review.rating)}</div>
+          ${o.review.comment ? `<div class="rcomment">${escapeHtml(o.review.comment)}</div>` : ''}
+        </div>
+      ` : `
+        <div class="review-form" id="reviewForm${o.id}">
+          <div style="font-size:0.85rem; font-weight:600; margin-bottom:8px;">Rate this order</div>
+          <div class="star-picker" data-order="${o.id}" data-value="0">
+            ${[1,2,3,4,5].map(n => `<span data-n="${n}">☆</span>`).join('')}
+          </div>
+          <input type="text" class="review-comment-input" placeholder="Optional comment" style="width:100%; padding:9px 11px; border:1px solid var(--line); border-radius:6px; font-size:0.85rem; margin-bottom:10px;">
+          <button class="btn small" onclick="submitReview(${o.id})">Submit review</button>
+        </div>
+      `) : ''}
+    </div>
+  `;
+}
+
+function wireReviewForm(orderId){
+  const picker = document.querySelector(`.star-picker[data-order="${orderId}"]`);
+  if (!picker) return;
+  picker.querySelectorAll('span').forEach(span => {
+    span.addEventListener('click', () => {
+      const n = Number(span.dataset.n);
+      picker.dataset.value = n;
+      picker.querySelectorAll('span').forEach(s => {
+        s.textContent = Number(s.dataset.n) <= n ? '★' : '☆';
+        s.classList.toggle('on', Number(s.dataset.n) <= n);
+      });
+    });
+  });
+}
+
+async function submitReview(orderId){
+  const picker = document.querySelector(`.star-picker[data-order="${orderId}"]`);
+  const rating = Number(picker?.dataset.value || 0);
+  if (!rating){ showToast('Pick a star rating first'); return; }
+  const form = document.getElementById(`reviewForm${orderId}`);
+  const comment = form.querySelector('.review-comment-input').value.trim();
+  try{
+    await api('/api/reviews', { method:'POST', body:{ order_id: orderId, rating, comment } });
+    showToast('Thanks for the review!');
+    refreshOrders();
+  }catch(err){
+    showToast(err.message);
+  }
 }
 
 init();

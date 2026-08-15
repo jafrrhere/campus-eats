@@ -240,3 +240,41 @@ main.page{ padding:34px 0 80px; }
   opacity:0; pointer-events:none; transition:all 0.25s ease; z-index:100;
 }
 .toast.show{ opacity:1; transform:translateX(-50%) translateY(0); }
+
+/* ===== v2 additions: ratings, delivery, reviews, images ===== */
+.stars{ color:var(--amber); letter-spacing:1px; font-size:0.95rem; }
+.stars-num{ font-size:0.78rem; color:var(--ink-soft); margin-left:5px; }
+.stars-none{ font-size:0.78rem; color:var(--ink-soft); }
+
+.rest-card .art-bg{ height:64px; background-size:cover; background-position:center; position:relative; }
+.rest-card .rating-row{ margin-top:6px; }
+
+.menu-row .thumb{ width:44px; height:44px; border-radius:6px; object-fit:cover; flex-shrink:0; margin-right:12px; background:var(--paper-2); }
+.menu-row-inner{ display:flex; align-items:center; flex:1; }
+
+.delivery-field{ margin:14px 0 4px; }
+
+.review-card{ padding:16px 0; border-bottom:1px solid var(--line); }
+.review-card:last-child{ border-bottom:none; }
+.review-card .rhead{ display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; }
+.review-card .rname{ font-weight:600; font-size:0.88rem; }
+.review-card .rdate{ font-size:0.75rem; color:var(--ink-soft); }
+.review-card .rcomment{ font-size:0.88rem; color:var(--ink-soft); margin-top:4px; }
+
+.review-form{ background:var(--paper-2); border-radius:var(--radius); padding:14px; margin-top:12px; }
+.star-picker{ display:flex; gap:4px; font-size:1.4rem; cursor:pointer; margin-bottom:10px; }
+.star-picker span{ color:var(--line); transition:color 0.1s; }
+.star-picker span.on{ color:var(--amber); }
+
+.image-upload-box{
+  display:flex; align-items:center; gap:14px; padding:14px; border:1px dashed var(--line); border-radius:var(--radius);
+  background:#fff;
+}
+.image-upload-box .preview{ width:64px; height:64px; border-radius:6px; object-fit:cover; background:var(--paper-2); flex-shrink:0; }
+.image-upload-box .preview.placeholder{ display:flex; align-items:center; justify-content:center; color:var(--ink-soft); font-size:0.7rem; text-align:center; }
+.image-upload-box input[type=file]{ font-size:0.8rem; }
+.upload-disabled-note{ font-size:0.78rem; color:var(--ink-soft); margin-top:8px; }
+
+.pay-badge{ font-family:'IBM Plex Mono', monospace; font-size:0.68rem; padding:4px 10px; border-radius:20px; }
+.pay-unpaid{ background:#FBEED6; color:#8A5A0F; }
+.pay-paid{ background:#DCEBDF; color:#1E5330; }

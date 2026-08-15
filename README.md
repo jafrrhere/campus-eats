@@ -110,6 +110,79 @@ The API enforces valid transitions server-side (`STATUS_TRANSITIONS` in
   order time** (so a later menu price change doesn't rewrite history).
 - `sessions` — auth tokens, checked via `Authorization: Bearer <token>`.
 
+## v2 additions: delivery, payments, ratings, images
+
+- **Order types** are now Dine-in, Takeaway, or **Delivery** (with a delivery
+  address field). Only delivery orders get a delivery charge added — dine-in
+  and takeaway stay free. The charge amount is set by the `DELIVERY_CHARGE`
+  environment variable (defaults to ₹25).
+- **Payments** go through **Razorpay in test mode** — a real checkout flow
+  with no real money involved, using Razorpay's `rzp_test_...` keys. If
+  those keys aren't set as environment variables, the app just skips the
+  payment step entirely (orders still work, marked "unpaid" — treat that as
+  "pay at the counter" for the demo).
+- **Ratings & reviews**: once an order reaches `completed`, the customer who
+  placed it can leave a 1–5 star rating + optional comment. Restaurant cards
+  and detail pages show the average rating and review count.
+- **Photos** for a restaurant's profile and individual menu items, uploaded
+  from the vendor's own device, stored via a free **Cloudinary** account
+  (needed because Render's free tier has no persistent disk to save
+  uploaded files to directly).
+
+None of these need code changes to turn on — they're controlled entirely by
+environment variables (see below). Leave any of them unset and that feature
+just quietly stays off; the app still works.
+
+### Environment variables
+
+| Variable | Required for | Where to get it |
+|---|---|---|
+| `RAZORPAY_KEY_ID` | Payments | Razorpay Dashboard → test mode → API Keys |
+| `RAZORPAY_KEY_SECRET` | Payments | same place, shown once when generated |
+| `CLOUDINARY_CLOUD_NAME` | Image uploads | Cloudinary Dashboard homepage |
+| `CLOUDINARY_UPLOAD_PRESET` | Image uploads | Settings → Upload → an **unsigned** preset you create |
+| `DELIVERY_CHARGE` | optional | flat rupee amount, defaults to `25` |
+| `PORT` | set automatically by Render | don't set this yourself |
+
+**Setting up Razorpay (free, test mode, no KYC needed):**
+1. Sign up at [dashboard.razorpay.com](https://dashboard.razorpay.com).
+2. Make sure you're in **Test Mode** (toggle in the dashboard).
+3. Account & Settings → API Keys → Generate Test Key. Copy the **Key Id**
+   (`rzp_test_...`) and **Key Secret** — the secret is shown once, save it.
+4. Test payments use dummy card `4111 1111 1111 1111`, any future expiry,
+   any CVV — no real money ever moves in test mode.
+
+**Setting up Cloudinary (free tier):**
+1. Sign up at [cloudinary.com](https://cloudinary.com).
+2. Your **Cloud name** is right on the dashboard homepage.
+3. Go to Settings → Upload → "Upload presets" → **Add upload preset**.
+   Set **Signing Mode** to **Unsigned**, save, and copy its name — that's
+   your `CLOUDINARY_UPLOAD_PRESET`. (Unsigned means no API secret needs to
+   sit on the server, which keeps this simple and free.)
+
+**Setting these locally (PowerShell), before `python3 app.py`:**
+```powershell
+$env:RAZORPAY_KEY_ID="rzp_test_xxxxxxxx"
+$env:RAZORPAY_KEY_SECRET="xxxxxxxxxxxxxxxx"
+$env:CLOUDINARY_CLOUD_NAME="your-cloud-name"
+$env:CLOUDINARY_UPLOAD_PRESET="your-preset-name"
+python3 app.py
+```
+These only last for that terminal session — set them again next time you
+open a new terminal, or use `setx` instead of `$env:` for them to persist.
+
+**Setting these on Render:** your service's dashboard → **Environment** tab
+→ Add Environment Variable, one per row → Save. Render redeploys
+automatically after you save.
+
+### Important: reset your database after this update
+
+This update changed the database schema (new columns/tables for delivery,
+payments, reviews, images). **Delete your local `backend/campus_eats.db`**
+before running again, so it re-seeds cleanly — an old file from before this
+update will be missing the new columns and cause errors. On Render this
+happens automatically since the free tier has no persistent disk anyway.
+
 ## Things to extend if you have time
 
 - Password reset / email verification (currently none — fine for a demo).

@@ -25,6 +25,8 @@ let orders = [];
 let menu = [];
 let restaurant = Auth.getUser().restaurant;
 let ordersPoll = null;
+let config = { cloudinary_enabled: false };
+let pendingItemImageUrl = null;
 
 const NEXT_STATUS = {
   placed: { next: 'accepted', label: 'Accept order' },
@@ -42,6 +44,7 @@ function tabsHtml(){
 
 async function init(){
   renderTopbar('topbarContainer', tabsHtml());
+  try{ config = await getConfig(); }catch(e){ /* defaults above */ }
   await goOrders();
 }
 
@@ -73,13 +76,14 @@ function renderOrders(){
 
   const orderCard = (o) => {
     const action = NEXT_STATUS[o.status];
+    const typeLabel = o.order_type === 'dine_in' ? 'Dine-in' : o.order_type === 'takeaway' ? 'Takeaway' : 'Delivery';
     return `
       <div class="panel order-card">
         <div class="top-row">
           <div>
             <div class="oid mono">ORDER #${o.id}</div>
             <h4>${escapeHtml(o.customer_name)}</h4>
-            <div class="sub">${o.order_type === 'dine_in' ? 'Dine-in' : 'Takeaway'} · ${formatTime(o.created_at)}</div>
+            <div class="sub">${typeLabel} · ${formatTime(o.created_at)}${o.delivery_address ? ` · ${escapeHtml(o.delivery_address)}` : ''}</div>
           </div>
           <span class="status-pill status-${o.status}">${o.status.replace('_',' ')}</span>
         </div>
@@ -87,8 +91,12 @@ function renderOrders(){
           ${o.items.map(i => `${i.qty}× ${escapeHtml(i.name)}`).join(' · ')}
           ${o.note ? `<br><em>Note: ${escapeHtml(o.note)}</em>` : ''}
         </div>
-        <div class="cart-total" style="border-top:none; padding-top:0;">
-          <span>Total</span><span>${formatMoney(o.total)}</span>
+        <div class="cart-total" style="border-top:none; padding-top:0; align-items:center;">
+          <span>Total ${o.delivery_charge > 0 ? `(incl. ${formatMoney(o.delivery_charge)} delivery)` : ''}</span>
+          <span style="display:flex; align-items:center; gap:10px;">
+            ${formatMoney(o.total)}
+            <span class="pay-badge pay-${o.payment_status}">${o.payment_status}</span>
+          </span>
         </div>
         ${action || o.status === 'placed' ? `
           <div class="order-actions">
@@ -131,10 +139,25 @@ async function goMenu(){
     const data = await api('/api/restaurants/' + restaurant.id);
     menu = data.menu;
     restaurant = data.restaurant;
+    pendingItemImageUrl = null;
     renderMenu();
   }catch(err){
     content.innerHTML = `<div class="error-box">${escapeHtml(err.message)}</div>`;
   }
+}
+
+function uploadBoxHtml(currentUrl, inputId, previewId){
+  return `
+    <div class="image-upload-box">
+      ${currentUrl
+        ? `<img class="preview" id="${previewId}" src="${escapeHtml(currentUrl)}">`
+        : `<div class="preview placeholder" id="${previewId}">No photo</div>`}
+      <div>
+        <input type="file" id="${inputId}" accept="image/*" ${config.cloudinary_enabled ? '' : 'disabled'}>
+        ${!config.cloudinary_enabled ? `<div class="upload-disabled-note">Photo upload isn't set up yet on this server (needs a free Cloudinary account — see DEPLOY.md).</div>` : ''}
+      </div>
+    </div>
+  `;
 }
 
 function renderMenu(){
@@ -146,9 +169,15 @@ function renderMenu(){
         ${restaurant.is_open ? 'Mark restaurant closed' : 'Mark restaurant open'}
       </button>
     </div>
-    <p style="color:var(--ink-soft); margin-bottom:24px;">
+    <p style="color:var(--ink-soft); margin-bottom:8px;">
       Currently <strong>${restaurant.is_open ? 'open' : 'closed'}</strong> for orders.
+      ${starsHtml(restaurant.avg_rating, restaurant.review_count)}
     </p>
+
+    <div class="panel" style="margin-bottom:26px;">
+      <h3 style="font-size:1.0rem; margin-bottom:12px;">Restaurant photo</h3>
+      ${uploadBoxHtml(restaurant.image_url, 'restaurantImageInput', 'restaurantPreview')}
+    </div>
 
     <div class="grid-2">
       <div>
@@ -156,12 +185,15 @@ function renderMenu(){
           <div class="menu-list">
             ${menu.map(item => `
               <div class="menu-row">
-                <div class="info">
-                  <div class="name-row">
-                    <span class="veg-dot ${item.veg ? '' : 'nonveg'}"></span>
-                    <strong>${escapeHtml(item.name)}</strong>
+                <div class="menu-row-inner">
+                  ${item.image_url ? `<img class="thumb" src="${escapeHtml(item.image_url)}">` : ''}
+                  <div class="info">
+                    <div class="name-row">
+                      <span class="veg-dot ${item.veg ? '' : 'nonveg'}"></span>
+                      <strong>${escapeHtml(item.name)}</strong>
+                    </div>
+                    <div class="price">${formatMoney(item.price)} · ${escapeHtml(item.category||'General')}</div>
                   </div>
-                  <div class="price">${formatMoney(item.price)} · ${escapeHtml(item.category||'General')}</div>
                 </div>
                 <div style="display:flex; gap:8px; align-items:center;">
                   <button class="btn small outline" onclick="toggleAvailable(${item.id}, ${item.available ? 0 : 1})">
@@ -200,12 +232,28 @@ function renderMenu(){
                 <option value="0">Non-vegetarian</option>
               </select>
             </div>
-            <button type="submit" class="btn full">Add item</button>
+            <div class="field">
+              <label>Photo</label>
+              ${uploadBoxHtml(null, 'itemImageInput', 'itemPreview')}
+            </div>
+            <button type="submit" class="btn full" style="margin-top:6px;">Add item</button>
           </form>
         </div>
       </div>
     </div>
   `;
+
+  wireImageInput('restaurantImageInput', 'restaurantPreview', async (url) => {
+    try{
+      const data = await api('/api/restaurants/me', { method:'PUT', body:{ image_url: url } });
+      restaurant = data.restaurant;
+      showToast('Restaurant photo updated');
+    }catch(err){ showToast(err.message); }
+  });
+
+  wireImageInput('itemImageInput', 'itemPreview', async (url) => {
+    pendingItemImageUrl = url;
+  });
 
   document.getElementById('addItemForm').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -214,10 +262,40 @@ function renderMenu(){
         name: document.getElementById('itName').value.trim(),
         price: Number(document.getElementById('itPrice').value),
         category: document.getElementById('itCategory').value.trim() || 'General',
-        veg: document.getElementById('itVeg').value === '1'
+        veg: document.getElementById('itVeg').value === '1',
+        image_url: pendingItemImageUrl
       }});
       showToast('Item added');
       goMenu();
+    }catch(err){
+      showToast(err.message);
+    }
+  });
+}
+
+function wireImageInput(inputId, previewId, onUploaded){
+  const input = document.getElementById(inputId);
+  if (!input || !config.cloudinary_enabled) return;
+  input.addEventListener('change', async () => {
+    const file = input.files[0];
+    if (!file) return;
+    const preview = document.getElementById(previewId);
+    preview.textContent = '';
+    preview.classList.remove('placeholder');
+    try{
+      showToast('Uploading photo…');
+      const url = await uploadImageFile(file);
+      if (preview.tagName === 'IMG'){
+        preview.src = url;
+      } else {
+        const img = document.createElement('img');
+        img.className = 'preview';
+        img.id = previewId;
+        img.src = url;
+        preview.replaceWith(img);
+      }
+      await onUploaded(url);
+      showToast('Photo uploaded');
     }catch(err){
       showToast(err.message);
     }

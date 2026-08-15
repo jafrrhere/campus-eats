@@ -3,18 +3,25 @@ Campus Eats — backend server
 -----------------------------
 A self-contained REST API + static file server for a campus food-ordering app.
 
-Deliberately built with ONLY the Python standard library (http.server, sqlite3,
-json, hashlib) so it runs anywhere with just `python3 app.py` — no pip install,
-no internet connection, no external services required. That makes it easy to
-run on a lab machine or submit as a college project.
+Built with ONLY the Python standard library (http.server, sqlite3, json,
+hashlib, urllib) so it runs anywhere with just `python3 app.py` — no pip
+install required for the core app. That makes it easy to run on a lab
+machine or submit as a college project.
+
+Optional integrations (off by default, enabled via environment variables):
+  - Razorpay test-mode payments  -> RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET
+  - Cloudinary image uploads     -> CLOUDINARY_CLOUD_NAME, CLOUDINARY_UPLOAD_PRESET
+  - Delivery charge amount       -> DELIVERY_CHARGE (defaults to 25)
+See DEPLOY.md / README.md for how to get free credentials for these.
 
 Run:
     cd backend
     python3 app.py
     -> open http://localhost:8000 in your browser
 
-Data is stored in backend/campus_eats.db (SQLite). Delete that file to reset
-all data back to the seeded demo state.
+Data is stored in backend/campus_eats.db (SQLite). This update changes the
+schema (delivery orders, payments, reviews, images) — delete that file to
+get a clean re-seeded database rather than trying to migrate an old one.
 """
 
 import http.server
@@ -25,9 +32,13 @@ import os
 import re
 import secrets
 import hashlib
+import hmac
+import base64
+import uuid
 import mimetypes
-import posixpath
 import urllib.parse
+import urllib.request
+import urllib.error
 from datetime import datetime, timezone
 
 # --------------------------------------------------------------------------
@@ -42,9 +53,8 @@ DB_PATH = os.path.join(BACKEND_DIR, "campus_eats.db")
 FRONTEND_DIR = os.path.abspath(os.path.join(BACKEND_DIR, "..", "frontend"))
 
 VALID_CUSTOMER_ROLES = ("student", "teacher")
-VALID_ORDER_TYPES = ("dine_in", "takeaway")
+VALID_ORDER_TYPES = ("dine_in", "takeaway", "delivery")
 VALID_STATUSES = ("placed", "accepted", "preparing", "ready", "completed", "cancelled")
-# what status a restaurant is allowed to move an order to, from its current status
 STATUS_TRANSITIONS = {
     "placed": {"accepted", "cancelled"},
     "accepted": {"preparing", "cancelled"},
@@ -53,6 +63,21 @@ STATUS_TRANSITIONS = {
     "completed": set(),
     "cancelled": set(),
 }
+
+MAX_UPLOAD_BYTES = 6 * 1024 * 1024  # 6MB
+
+RAZORPAY_KEY_ID = os.environ.get("RAZORPAY_KEY_ID", "").strip()
+RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "").strip()
+RAZORPAY_ENABLED = bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
+
+CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+CLOUDINARY_UPLOAD_PRESET = os.environ.get("CLOUDINARY_UPLOAD_PRESET", "").strip()
+CLOUDINARY_ENABLED = bool(CLOUDINARY_CLOUD_NAME and CLOUDINARY_UPLOAD_PRESET)
+
+try:
+    DELIVERY_CHARGE = float(os.environ.get("DELIVERY_CHARGE", "25"))
+except ValueError:
+    DELIVERY_CHARGE = 25.0
 
 
 # --------------------------------------------------------------------------
@@ -91,7 +116,8 @@ def init_db():
             type TEXT NOT NULL CHECK(type IN ('cafe','mess')),
             location TEXT,
             description TEXT,
-            is_open INTEGER NOT NULL DEFAULT 1
+            is_open INTEGER NOT NULL DEFAULT 1,
+            image_url TEXT
         );
 
         CREATE TABLE IF NOT EXISTS menu_items (
@@ -101,16 +127,25 @@ def init_db():
             price REAL NOT NULL,
             category TEXT DEFAULT 'General',
             veg INTEGER NOT NULL DEFAULT 1,
-            available INTEGER NOT NULL DEFAULT 1
+            available INTEGER NOT NULL DEFAULT 1,
+            image_url TEXT
         );
 
+        -- order_type is validated in Python (VALID_ORDER_TYPES) rather than a
+        -- SQL CHECK constraint, so adding new order types later never requires
+        -- a schema migration.
         CREATE TABLE IF NOT EXISTS orders (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             customer_id INTEGER NOT NULL REFERENCES users(id),
             restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
-            order_type TEXT NOT NULL CHECK(order_type IN ('dine_in','takeaway')),
+            order_type TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'placed',
             total REAL NOT NULL,
+            delivery_charge REAL NOT NULL DEFAULT 0,
+            delivery_address TEXT,
+            payment_status TEXT NOT NULL DEFAULT 'unpaid',
+            razorpay_order_id TEXT,
+            razorpay_payment_id TEXT,
             note TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -123,6 +158,16 @@ def init_db():
             name TEXT NOT NULL,
             price REAL NOT NULL,
             qty INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id),
+            customer_id INTEGER NOT NULL REFERENCES users(id),
+            restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
+            rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+            comment TEXT,
+            created_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS sessions (
@@ -181,7 +226,7 @@ def seed_demo_data(conn):
         )
 
     # demo customer accounts
-    make_user("Aisha Khan", "student@campus.edu", "password123", "student")
+    student_id = make_user("Aisha Khan", "student@campus.edu", "password123", "student")
     make_user("Dr. Rao", "teacher@campus.edu", "password123", "teacher")
 
     # Cafe Mocha
@@ -211,7 +256,117 @@ def seed_demo_data(conn):
     make_item(r3, "Filter Coffee", 30, "Beverages")
     make_item(r3, "Veg Uttapam", 65, "South Indian")
 
+    # a couple of demo completed orders + reviews so ratings aren't empty on first run
+    cur.execute(
+        """INSERT INTO orders (customer_id, restaurant_id, order_type, status, total, delivery_charge,
+                                payment_status, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (student_id, r1, "dine_in", "completed", 140, 0, "paid", now_iso(), now_iso()),
+    )
+    demo_order_id = cur.lastrowid
+    cur.execute(
+        "INSERT INTO order_items (order_id, menu_item_id, name, price, qty) VALUES (?,?,?,?,?)",
+        (demo_order_id, None, "Cappuccino", 60, 1),
+    )
+    cur.execute(
+        "INSERT INTO reviews (order_id, customer_id, restaurant_id, rating, comment, created_at) VALUES (?,?,?,?,?,?)",
+        (demo_order_id, student_id, r1, 5, "Great coffee, quick service between classes.", now_iso()),
+    )
+
     conn.commit()
+
+
+# --------------------------------------------------------------------------
+# External integrations (all pure stdlib — urllib instead of `requests`)
+# --------------------------------------------------------------------------
+
+def razorpay_create_order(amount_rupees, receipt):
+    """Create a Razorpay order (test or live mode, depending on which keys are set)."""
+    url = "https://api.razorpay.com/v1/orders"
+    payload = json.dumps({
+        "amount": int(round(amount_rupees * 100)),  # paise
+        "currency": "INR",
+        "receipt": receipt,
+    }).encode("utf-8")
+    auth = base64.b64encode(f"{RAZORPAY_KEY_ID}:{RAZORPAY_KEY_SECRET}".encode()).decode()
+    req = urllib.request.Request(
+        url, data=payload, method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Basic {auth}"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def verify_razorpay_signature(razorpay_order_id, razorpay_payment_id, razorpay_signature):
+    payload = f"{razorpay_order_id}|{razorpay_payment_id}".encode("utf-8")
+    expected = hmac.new(RAZORPAY_KEY_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, razorpay_signature or "")
+
+
+def cloudinary_upload(file_bytes, filename, content_type):
+    """Unsigned upload — only needs a cloud name + an unsigned upload preset, no secret key involved."""
+    boundary = uuid.uuid4().hex
+    parts = []
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="upload_preset"\r\n\r\n{CLOUDINARY_UPLOAD_PRESET}\r\n'.encode("utf-8")
+    )
+    safe_filename = (filename or "upload").replace('"', "")
+    parts.append(
+        (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe_filename}"\r\n'
+         f'Content-Type: {content_type or "application/octet-stream"}\r\n\r\n').encode("utf-8")
+        + file_bytes
+        + b"\r\n"
+    )
+    parts.append(f'--{boundary}--\r\n'.encode("utf-8"))
+    body = b"".join(parts)
+
+    url = f"https://api.cloudinary.com/v1_1/{CLOUDINARY_CLOUD_NAME}/image/upload"
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def parse_multipart_form(content_type_header, body):
+    """Minimal multipart/form-data parser (stdlib only) — enough for a single-file upload form."""
+    if not content_type_header or "multipart/form-data" not in content_type_header:
+        return {}
+    boundary = None
+    for piece in content_type_header.split(";"):
+        piece = piece.strip()
+        if piece.startswith("boundary="):
+            boundary = piece[len("boundary="):].strip('"')
+    if not boundary:
+        return {}
+
+    boundary_bytes = ("--" + boundary).encode("utf-8")
+    fields = {}
+    for segment in body.split(boundary_bytes):
+        segment = segment.strip(b"\r\n")
+        if not segment or segment == b"--":
+            continue
+        if b"\r\n\r\n" not in segment:
+            continue
+        header_blob, _, data = segment.partition(b"\r\n\r\n")
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        name, filename, ctype = None, None, "application/octet-stream"
+        for line in header_blob.decode("utf-8", errors="ignore").split("\r\n"):
+            low = line.lower()
+            if low.startswith("content-disposition"):
+                for bit in line.split(";"):
+                    bit = bit.strip()
+                    if bit.startswith("name="):
+                        name = bit[len("name="):].strip('"')
+                    elif bit.startswith("filename="):
+                        filename = bit[len("filename="):].strip('"')
+            elif low.startswith("content-type"):
+                ctype = line.split(":", 1)[1].strip()
+        if name:
+            fields[name] = {"data": data, "filename": filename, "content_type": ctype}
+    return fields
 
 
 # --------------------------------------------------------------------------
@@ -235,6 +390,15 @@ def get_user_by_token(conn, token):
         (token,),
     ).fetchone()
     return row
+
+
+def restaurant_rating_summary(conn, restaurant_id):
+    row = conn.execute(
+        "SELECT COUNT(*) AS c, AVG(rating) AS a FROM reviews WHERE restaurant_id = ?", (restaurant_id,)
+    ).fetchone()
+    count = row["c"] or 0
+    avg = round(row["a"], 1) if row["a"] is not None else None
+    return avg, count
 
 
 class ApiError(Exception):
@@ -261,7 +425,7 @@ def route(method, pattern):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    server_version = "CampusEats/1.0"
+    server_version = "CampusEats/2.0"
 
     # ---- low level helpers ----
 
@@ -276,11 +440,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json_body(self):
+    def _read_raw_body(self):
         length = int(self.headers.get("Content-Length", 0) or 0)
         if length == 0:
+            return b""
+        if length > MAX_UPLOAD_BYTES:
+            raise ApiError(413, f"Upload too large (max {MAX_UPLOAD_BYTES // (1024*1024)}MB)")
+        return self.rfile.read(length)
+
+    def _read_json_body(self):
+        raw = self._read_raw_body()
+        if not raw:
             return {}
-        raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8"))
         except json.JSONDecodeError:
@@ -303,7 +474,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
-        # API routes
         if path.startswith("/api/"):
             for m, regex, fn in ROUTES:
                 if m != method:
@@ -315,6 +485,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         fn(self, conn, query, *match.groups())
                     except ApiError as e:
                         self._send_json(e.status, {"error": e.message})
+                    except urllib.error.HTTPError as e:
+                        detail = e.read().decode("utf-8", errors="ignore")
+                        self._send_json(502, {"error": f"Upstream service error: {detail[:300]}"})
+                    except urllib.error.URLError as e:
+                        self._send_json(502, {"error": f"Could not reach upstream service: {e.reason}"})
                     except Exception as e:  # pragma: no cover - safety net
                         self._send_json(500, {"error": f"Server error: {e}"})
                     finally:
@@ -323,7 +498,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"error": "No such API route"})
             return
 
-        # static files
         if method == "GET":
             self._serve_static(path)
         else:
@@ -335,11 +509,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             path = "/index.html"
 
         # URL paths always use forward slashes, regardless of OS — normalize
-        # with posixpath first (collapses "..", double slashes, etc.), THEN
-        # build an OS-appropriate filesystem path. Doing this with
-        # os.path.normpath directly on Windows turns "/index.html" into a
-        # path anchored at the drive root, which broke static file serving
-        # there — this two-step approach avoids that.
+        # with posixpath first, THEN build an OS-appropriate filesystem path.
+        import posixpath
         normalized = posixpath.normpath(path).lstrip("/")
         parts = [p for p in normalized.split("/") if p not in ("", ".", "..")]
 
@@ -390,6 +561,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         print("%s - %s" % (self.address_string(), fmt % args))
+
+
+# --------------------------------------------------------------------------
+# Routes: config
+# --------------------------------------------------------------------------
+
+@route("GET", r"/api/config")
+def get_config(self, conn, query):
+    self._send_json(200, {
+        "razorpay_enabled": RAZORPAY_ENABLED,
+        "razorpay_key_id": RAZORPAY_KEY_ID if RAZORPAY_ENABLED else None,
+        "cloudinary_enabled": CLOUDINARY_ENABLED,
+        "delivery_charge": DELIVERY_CHARGE,
+    })
 
 
 # --------------------------------------------------------------------------
@@ -485,7 +670,7 @@ def me(self, conn, query):
 
 
 # --------------------------------------------------------------------------
-# Routes: restaurants & menu (public browse + owner management)
+# Routes: restaurants & menu
 # --------------------------------------------------------------------------
 
 @route("GET", r"/api/restaurants")
@@ -497,7 +682,14 @@ def list_restaurants(self, conn, query):
            GROUP BY r.id
            ORDER BY r.name"""
     ).fetchall()
-    self._send_json(200, {"restaurants": [dict(r) for r in rows]})
+    out = []
+    for r in rows:
+        d = dict(r)
+        avg, count = restaurant_rating_summary(conn, r["id"])
+        d["avg_rating"] = avg
+        d["review_count"] = count
+        out.append(d)
+    self._send_json(200, {"restaurants": out})
 
 
 @route("GET", r"/api/restaurants/(\d+)")
@@ -508,7 +700,45 @@ def get_restaurant(self, conn, query, rid):
     items = conn.execute(
         "SELECT * FROM menu_items WHERE restaurant_id = ? ORDER BY category, name", (rid,)
     ).fetchall()
-    self._send_json(200, {"restaurant": dict(r), "menu": [dict(i) for i in items]})
+    reviews = conn.execute(
+        """SELECT reviews.*, users.name AS customer_name
+           FROM reviews JOIN users ON users.id = reviews.customer_id
+           WHERE reviews.restaurant_id = ?
+           ORDER BY reviews.id DESC LIMIT 20""",
+        (rid,),
+    ).fetchall()
+    avg, count = restaurant_rating_summary(conn, rid)
+
+    d = dict(r)
+    d["avg_rating"] = avg
+    d["review_count"] = count
+    self._send_json(200, {
+        "restaurant": d,
+        "menu": [dict(i) for i in items],
+        "reviews": [dict(rv) for rv in reviews],
+    })
+
+
+@route("PUT", r"/api/restaurants/me")
+def update_my_restaurant(self, conn, query):
+    user = self._auth_user(conn)
+    self._require_role(user, "restaurant")
+    r = conn.execute("SELECT * FROM restaurants WHERE user_id = ?", (user["id"],)).fetchone()
+    if not r:
+        raise ApiError(404, "No restaurant profile found")
+    body = self._read_json_body()
+    name = body.get("name", r["name"])
+    location = body.get("location", r["location"])
+    description = body.get("description", r["description"])
+    is_open = int(bool(body.get("is_open", r["is_open"])))
+    image_url = body.get("image_url", r["image_url"])
+    conn.execute(
+        "UPDATE restaurants SET name=?, location=?, description=?, is_open=?, image_url=? WHERE id=?",
+        (name, location, description, is_open, image_url, r["id"]),
+    )
+    conn.commit()
+    updated = conn.execute("SELECT * FROM restaurants WHERE id = ?", (r["id"],)).fetchone()
+    self._send_json(200, {"restaurant": dict(updated)})
 
 
 @route("POST", r"/api/menu-items")
@@ -528,14 +758,15 @@ def create_menu_item(self, conn, query):
     category = (body.get("category") or "General").strip()
     veg = 1 if body.get("veg", True) else 0
     available = 1 if body.get("available", True) else 0
+    image_url = body.get("image_url")
 
     if not name or price <= 0:
         raise ApiError(400, "name and a positive price are required")
 
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO menu_items (restaurant_id, name, price, category, veg, available) VALUES (?,?,?,?,?,?)",
-        (r["id"], name, price, category, veg, available),
+        "INSERT INTO menu_items (restaurant_id, name, price, category, veg, available, image_url) VALUES (?,?,?,?,?,?,?)",
+        (r["id"], name, price, category, veg, available, image_url),
     )
     conn.commit()
     item = conn.execute("SELECT * FROM menu_items WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -557,6 +788,7 @@ def update_menu_item(self, conn, query, item_id):
     category = body.get("category", item["category"])
     veg = int(bool(body.get("veg", item["veg"])))
     available = int(bool(body.get("available", item["available"])))
+    image_url = body.get("image_url", item["image_url"])
 
     try:
         price = float(price)
@@ -566,8 +798,8 @@ def update_menu_item(self, conn, query, item_id):
         raise ApiError(400, "name and a positive price are required")
 
     conn.execute(
-        "UPDATE menu_items SET name=?, price=?, category=?, veg=?, available=? WHERE id=?",
-        (name, price, category, veg, available, item_id),
+        "UPDATE menu_items SET name=?, price=?, category=?, veg=?, available=?, image_url=? WHERE id=?",
+        (name, price, category, veg, available, image_url, item_id),
     )
     conn.commit()
     updated = conn.execute("SELECT * FROM menu_items WHERE id = ?", (item_id,)).fetchone()
@@ -587,84 +819,38 @@ def delete_menu_item(self, conn, query, item_id):
     self._send_json(200, {"ok": True})
 
 
-@route("PUT", r"/api/restaurants/me")
-def update_my_restaurant(self, conn, query):
+# --------------------------------------------------------------------------
+# Routes: image upload (Cloudinary)
+# --------------------------------------------------------------------------
+
+@route("POST", r"/api/upload-image")
+def upload_image(self, conn, query):
     user = self._auth_user(conn)
     self._require_role(user, "restaurant")
-    r = conn.execute("SELECT * FROM restaurants WHERE user_id = ?", (user["id"],)).fetchone()
-    if not r:
-        raise ApiError(404, "No restaurant profile found")
-    body = self._read_json_body()
-    name = body.get("name", r["name"])
-    location = body.get("location", r["location"])
-    description = body.get("description", r["description"])
-    is_open = int(bool(body.get("is_open", r["is_open"])))
-    conn.execute(
-        "UPDATE restaurants SET name=?, location=?, description=?, is_open=? WHERE id=?",
-        (name, location, description, is_open, r["id"]),
-    )
-    conn.commit()
-    updated = conn.execute("SELECT * FROM restaurants WHERE id = ?", (r["id"],)).fetchone()
-    self._send_json(200, {"restaurant": dict(updated)})
+
+    if not CLOUDINARY_ENABLED:
+        raise ApiError(400, "Image upload isn't configured — set CLOUDINARY_CLOUD_NAME and "
+                             "CLOUDINARY_UPLOAD_PRESET on the server (see DEPLOY.md).")
+
+    content_type = self.headers.get("Content-Type", "")
+    raw = self._read_raw_body()
+    fields = parse_multipart_form(content_type, raw)
+    file_field = fields.get("image")
+    if not file_field or not file_field["data"]:
+        raise ApiError(400, "No image file received (expected a form field named 'image')")
+    if not (file_field["content_type"] or "").startswith("image/"):
+        raise ApiError(400, "Uploaded file must be an image")
+
+    result = cloudinary_upload(file_field["data"], file_field["filename"], file_field["content_type"])
+    if "secure_url" not in result:
+        raise ApiError(502, result.get("error", {}).get("message", "Image upload failed"))
+
+    self._send_json(200, {"url": result["secure_url"]})
 
 
 # --------------------------------------------------------------------------
 # Routes: orders
 # --------------------------------------------------------------------------
-
-@route("POST", r"/api/orders")
-def create_order(self, conn, query):
-    user = self._auth_user(conn)
-    self._require_role(user, *VALID_CUSTOMER_ROLES)
-
-    body = self._read_json_body()
-    restaurant_id = body.get("restaurant_id")
-    order_type = body.get("order_type")
-    note = (body.get("note") or "").strip()
-    items = body.get("items") or []
-
-    if order_type not in VALID_ORDER_TYPES:
-        raise ApiError(400, "order_type must be 'dine_in' or 'takeaway'")
-    if not items:
-        raise ApiError(400, "Order must include at least one item")
-
-    restaurant = conn.execute("SELECT * FROM restaurants WHERE id = ?", (restaurant_id,)).fetchone()
-    if not restaurant:
-        raise ApiError(404, "Restaurant not found")
-    if not restaurant["is_open"]:
-        raise ApiError(400, "This restaurant is currently closed")
-
-    total = 0.0
-    resolved_items = []
-    for entry in items:
-        mid = entry.get("menu_item_id")
-        qty = int(entry.get("qty", 1))
-        if qty <= 0:
-            raise ApiError(400, "Item quantity must be positive")
-        mi = conn.execute(
-            "SELECT * FROM menu_items WHERE id = ? AND restaurant_id = ?", (mid, restaurant_id)
-        ).fetchone()
-        if not mi or not mi["available"]:
-            raise ApiError(400, f"Item {mid} is not available")
-        total += mi["price"] * qty
-        resolved_items.append((mi, qty))
-
-    cur = conn.cursor()
-    cur.execute(
-        """INSERT INTO orders (customer_id, restaurant_id, order_type, status, total, note, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?)""",
-        (user["id"], restaurant_id, order_type, "placed", total, note, now_iso(), now_iso()),
-    )
-    order_id = cur.lastrowid
-    for mi, qty in resolved_items:
-        cur.execute(
-            "INSERT INTO order_items (order_id, menu_item_id, name, price, qty) VALUES (?,?,?,?,?)",
-            (order_id, mi["id"], mi["name"], mi["price"], qty),
-        )
-    conn.commit()
-
-    self._send_json(201, {"order": _full_order(conn, order_id)})
-
 
 def _full_order(conn, order_id):
     o = conn.execute(
@@ -676,9 +862,121 @@ def _full_order(conn, order_id):
         (order_id,),
     ).fetchone()
     items = conn.execute("SELECT * FROM order_items WHERE order_id = ?", (order_id,)).fetchall()
+    review = conn.execute("SELECT * FROM reviews WHERE order_id = ?", (order_id,)).fetchone()
     d = dict(o)
     d["items"] = [dict(i) for i in items]
+    d["review"] = dict(review) if review else None
     return d
+
+
+@route("POST", r"/api/orders")
+def create_order(self, conn, query):
+    user = self._auth_user(conn)
+    self._require_role(user, *VALID_CUSTOMER_ROLES)
+
+    body = self._read_json_body()
+    restaurant_id = body.get("restaurant_id")
+    order_type = body.get("order_type")
+    note = (body.get("note") or "").strip()
+    delivery_address = (body.get("delivery_address") or "").strip()
+    items = body.get("items") or []
+
+    if order_type not in VALID_ORDER_TYPES:
+        raise ApiError(400, "order_type must be 'dine_in', 'takeaway' or 'delivery'")
+    if order_type == "delivery" and not delivery_address:
+        raise ApiError(400, "delivery_address is required for delivery orders")
+    if not items:
+        raise ApiError(400, "Order must include at least one item")
+
+    restaurant = conn.execute("SELECT * FROM restaurants WHERE id = ?", (restaurant_id,)).fetchone()
+    if not restaurant:
+        raise ApiError(404, "Restaurant not found")
+    if not restaurant["is_open"]:
+        raise ApiError(400, "This restaurant is currently closed")
+
+    items_total = 0.0
+    resolved_items = []
+    for entry in items:
+        mid = entry.get("menu_item_id")
+        qty = int(entry.get("qty", 1))
+        if qty <= 0:
+            raise ApiError(400, "Item quantity must be positive")
+        mi = conn.execute(
+            "SELECT * FROM menu_items WHERE id = ? AND restaurant_id = ?", (mid, restaurant_id)
+        ).fetchone()
+        if not mi or not mi["available"]:
+            raise ApiError(400, f"Item {mid} is not available")
+        items_total += mi["price"] * qty
+        resolved_items.append((mi, qty))
+
+    delivery_charge = DELIVERY_CHARGE if order_type == "delivery" else 0.0
+    total = items_total + delivery_charge
+
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO orders (customer_id, restaurant_id, order_type, status, total, delivery_charge,
+                                delivery_address, payment_status, note, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (user["id"], restaurant_id, order_type, "placed", total, delivery_charge,
+         delivery_address or None, "unpaid", note, now_iso(), now_iso()),
+    )
+    order_id = cur.lastrowid
+    for mi, qty in resolved_items:
+        cur.execute(
+            "INSERT INTO order_items (order_id, menu_item_id, name, price, qty) VALUES (?,?,?,?,?)",
+            (order_id, mi["id"], mi["name"], mi["price"], qty),
+        )
+    conn.commit()
+
+    response = {"order": _full_order(conn, order_id)}
+
+    if RAZORPAY_ENABLED:
+        try:
+            rp_order = razorpay_create_order(total, receipt=f"campus-eats-order-{order_id}")
+            conn.execute("UPDATE orders SET razorpay_order_id=? WHERE id=?", (rp_order["id"], order_id))
+            conn.commit()
+            response["order"] = _full_order(conn, order_id)
+            response["razorpay"] = {
+                "key_id": RAZORPAY_KEY_ID,
+                "razorpay_order_id": rp_order["id"],
+                "amount": rp_order["amount"],
+                "currency": rp_order["currency"],
+            }
+        except Exception:
+            # Payment step just won't be offered for this order — the order itself
+            # is still placed, so a flaky Razorpay call never blocks ordering.
+            pass
+
+    self._send_json(201, response)
+
+
+@route("POST", r"/api/orders/(\d+)/verify-payment")
+def verify_payment(self, conn, query, order_id):
+    user = self._auth_user(conn)
+    self._require_role(user, *VALID_CUSTOMER_ROLES)
+
+    o = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+    if not o or o["customer_id"] != user["id"]:
+        raise ApiError(404, "Order not found")
+    if not RAZORPAY_ENABLED:
+        raise ApiError(400, "Payments aren't configured on this server")
+
+    body = self._read_json_body()
+    rp_order_id = body.get("razorpay_order_id")
+    rp_payment_id = body.get("razorpay_payment_id")
+    rp_signature = body.get("razorpay_signature")
+
+    if not rp_order_id or rp_order_id != o["razorpay_order_id"]:
+        raise ApiError(400, "Payment does not match this order")
+    if not verify_razorpay_signature(rp_order_id, rp_payment_id, rp_signature):
+        raise ApiError(400, "Payment verification failed — signature mismatch")
+
+    conn.execute(
+        "UPDATE orders SET payment_status='paid', razorpay_payment_id=?, updated_at=? WHERE id=?",
+        (rp_payment_id, now_iso(), order_id),
+    )
+    conn.commit()
+    self._send_json(200, {"order": _full_order(conn, order_id)})
 
 
 @route("GET", r"/api/orders")
@@ -737,6 +1035,46 @@ def update_order_status(self, conn, query, order_id):
 
 
 # --------------------------------------------------------------------------
+# Routes: reviews
+# --------------------------------------------------------------------------
+
+@route("POST", r"/api/reviews")
+def create_review(self, conn, query):
+    user = self._auth_user(conn)
+    self._require_role(user, *VALID_CUSTOMER_ROLES)
+
+    body = self._read_json_body()
+    order_id = body.get("order_id")
+    try:
+        rating = int(body.get("rating"))
+    except (TypeError, ValueError):
+        raise ApiError(400, "rating must be an integer 1-5")
+    comment = (body.get("comment") or "").strip()
+
+    if rating < 1 or rating > 5:
+        raise ApiError(400, "rating must be between 1 and 5")
+
+    o = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+    if not o or o["customer_id"] != user["id"]:
+        raise ApiError(404, "Order not found")
+    if o["status"] != "completed":
+        raise ApiError(400, "You can only review a completed order")
+
+    existing = conn.execute("SELECT id FROM reviews WHERE order_id = ?", (order_id,)).fetchone()
+    if existing:
+        raise ApiError(409, "This order has already been reviewed")
+
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO reviews (order_id, customer_id, restaurant_id, rating, comment, created_at) VALUES (?,?,?,?,?,?)",
+        (order_id, user["id"], o["restaurant_id"], rating, comment, now_iso()),
+    )
+    conn.commit()
+    review = conn.execute("SELECT * FROM reviews WHERE id = ?", (cur.lastrowid,)).fetchone()
+    self._send_json(201, {"review": dict(review)})
+
+
+# --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
 
@@ -749,6 +1087,9 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Campus Eats server running at http://localhost:{PORT}")
     print(f"Database file: {DB_PATH}")
+    print(f"Razorpay payments: {'ENABLED (test/live keys set)' if RAZORPAY_ENABLED else 'disabled (no keys set)'}")
+    print(f"Cloudinary uploads: {'ENABLED' if CLOUDINARY_ENABLED else 'disabled (no cloud name / preset set)'}")
+    print(f"Delivery charge: {DELIVERY_CHARGE}")
     print("Demo accounts (password: password123):")
     print("  student@campus.edu   (student)")
     print("  teacher@campus.edu   (teacher)")

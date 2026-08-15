@@ -92,6 +92,51 @@ function formatTime(iso){
   } catch(e){ return iso; }
 }
 
+let _configCache = null;
+async function getConfig(){
+  if (_configCache) return _configCache;
+  _configCache = await api('/api/config', { auth:false });
+  return _configCache;
+}
+
+async function uploadImageFile(file){
+  const form = new FormData();
+  form.append('image', file);
+  const res = await fetch(API_BASE + '/api/upload-image', {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer ' + Auth.getToken() },
+    body: form
+  });
+  let data = {};
+  try { data = await res.json(); } catch(e){ /* no body */ }
+  if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
+  return data.url;
+}
+
+let _razorpayScriptPromise = null;
+function loadRazorpayScript(){
+  if (window.Razorpay) return Promise.resolve();
+  if (_razorpayScriptPromise) return _razorpayScriptPromise;
+  _razorpayScriptPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.onload = resolve;
+    script.onerror = () => reject(new Error('Could not load the payment checkout script — check your internet connection.'));
+    document.head.appendChild(script);
+  });
+  return _razorpayScriptPromise;
+}
+
+function starsHtml(avg, count){
+  if (avg == null){
+    return `<span class="stars-none">No ratings yet</span>`;
+  }
+  const full = Math.round(avg);
+  let s = '';
+  for (let i = 1; i <= 5; i++) s += i <= full ? '★' : '☆';
+  return `<span class="stars">${s}</span><span class="stars-num">${avg.toFixed(1)}${count != null ? ` (${count})` : ''}</span>`;
+}
+
 function renderTopbar(containerId, extraTabsHtml){
   const user = Auth.getUser();
   if (!user) return;
