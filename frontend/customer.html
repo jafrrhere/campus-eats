@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Campus Eats — Order food</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<div id="topbarContainer"></div>
+
+<main class="page">
+  <div class="wrap" id="content">
+    <div class="loading">Loading…</div>
+  </div>
+</main>
+
+<script src="/common.js"></script>
+<script>
+requireCustomer();
+
+let view = 'browse';        // 'browse' | 'menu' | 'orders'
+let restaurants = [];
+let currentRestaurant = null;
+let currentMenu = [];
+let cart = {};              // menu_item_id -> qty
+let orderType = 'dine_in';
+let orders = [];
+let ordersPoll = null;
+
+function tabsHtml(){
+  return `
+    <button class="${view==='browse'?'active':''}" onclick="goBrowse()">Browse</button>
+    <button class="${view==='orders'?'active':''}" onclick="goOrders()">My orders</button>
+  `;
+}
+
+async function init(){
+  renderTopbar('topbarContainer', tabsHtml());
+  await goBrowse();
+}
+
+async function goBrowse(){
+  view = 'browse';
+  renderTopbar('topbarContainer', tabsHtml());
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Loading restaurants…</div>';
+  try{
+    const data = await api('/api/restaurants');
+    restaurants = data.restaurants;
+    renderBrowse();
+  }catch(err){
+    content.innerHTML = `<div class="error-box">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderBrowse(){
+  const content = document.getElementById('content');
+  if (restaurants.length === 0){
+    content.innerHTML = `<div class="empty-state"><h3>No cafes or messes yet</h3><p>Check back soon.</p></div>`;
+    return;
+  }
+  content.innerHTML = `
+    <h2 style="margin-bottom:4px;">Campus cafes &amp; messes</h2>
+    <p style="color:var(--ink-soft); margin-bottom:22px;">Pick a place, choose dine-in or takeaway, and order ahead.</p>
+    <div class="rest-grid">
+      ${restaurants.map(r => `
+        <div class="card rest-card ${r.is_open ? '' : 'closed'}" onclick="openRestaurant(${r.id})">
+          <div class="top-strip"><span class="type-tag">${r.type}</span></div>
+          <div class="body">
+            <h3>${escapeHtml(r.name)}</h3>
+            <div class="loc">${escapeHtml(r.location || '')}</div>
+            <div class="meta">
+              <span class="status-dot"><span class="dot"></span> ${r.is_open ? 'Open now' : 'Closed'}</span>
+              <span>${r.item_count} items</span>
+            </div>
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+async function openRestaurant(id){
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Loading menu…</div>';
+  try{
+    const data = await api('/api/restaurants/' + id);
+    currentRestaurant = data.restaurant;
+    currentMenu = data.menu;
+    cart = {};
+    orderType = 'dine_in';
+    view = 'menu';
+    renderMenu();
+  }catch(err){
+    content.innerHTML = `<div class="error-box">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderMenu(){
+  const content = document.getElementById('content');
+  const cats = [...new Set(currentMenu.map(i => i.category || 'General'))];
+
+  content.innerHTML = `
+    <span class="back-link" onclick="goBrowse()">← Back to all restaurants</span>
+    <div class="detail-header">
+      <div>
+        <h2>${escapeHtml(currentRestaurant.name)}</h2>
+        <p style="color:var(--ink-soft); margin-top:4px;">${escapeHtml(currentRestaurant.location||'')} · ${currentRestaurant.is_open ? 'Open now' : 'Currently closed'}</p>
+        ${currentRestaurant.description ? `<p style="color:var(--ink-soft); margin-top:6px; max-width:480px;">${escapeHtml(currentRestaurant.description)}</p>` : ''}
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-top:20px;">
+      <div>
+        <div class="order-type-toggle">
+          <button id="dineInBtn" class="${orderType==='dine_in'?'active':''}" onclick="setOrderType('dine_in')">🍽️ Dine-in</button>
+          <button id="takeawayBtn" class="${orderType==='takeaway'?'active':''}" onclick="setOrderType('takeaway')">🥡 Takeaway</button>
+        </div>
+
+        <div class="menu-list">
+          ${cats.map(cat => `
+            <div class="menu-cat">${escapeHtml(cat)}</div>
+            ${currentMenu.filter(i => (i.category||'General') === cat).map(item => menuRowHtml(item)).join('')}
+          `).join('')}
+        </div>
+      </div>
+
+      <div>
+        <div class="panel cart-panel">
+          <h3 style="font-size:1.05rem; margin-bottom:14px;">Your order</h3>
+          <div id="cartBody"></div>
+        </div>
+      </div>
+    </div>
+  `;
+  renderCart();
+}
+
+function menuRowHtml(item){
+  const qty = cart[item.id] || 0;
+  return `
+    <div class="menu-row">
+      <div class="info">
+        <div class="name-row">
+          <span class="veg-dot ${item.veg ? '' : 'nonveg'}"></span>
+          <strong>${escapeHtml(item.name)}</strong>
+        </div>
+        <div class="price">${formatMoney(item.price)}</div>
+        ${!item.available ? '<div class="unavailable-tag">Currently unavailable</div>' : ''}
+      </div>
+      ${item.available ? `
+        <div class="qty-control">
+          <button onclick="changeQty(${item.id}, -1)">−</button>
+          <span class="qty">${qty}</span>
+          <button onclick="changeQty(${item.id}, 1)">+</button>
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function setOrderType(t){
+  orderType = t;
+  document.getElementById('dineInBtn').classList.toggle('active', t==='dine_in');
+  document.getElementById('takeawayBtn').classList.toggle('active', t==='takeaway');
+}
+
+function changeQty(itemId, delta){
+  const next = (cart[itemId] || 0) + delta;
+  if (next <= 0) delete cart[itemId];
+  else cart[itemId] = next;
+  renderMenu();
+}
+
+function renderCart(){
+  const cartBody = document.getElementById('cartBody');
+  const entries = Object.entries(cart);
+  if (entries.length === 0){
+    cartBody.innerHTML = `<div class="cart-empty">Your cart is empty — add items from the menu.</div>`;
+    return;
+  }
+  let total = 0;
+  const rows = entries.map(([id, qty]) => {
+    const item = currentMenu.find(i => i.id == id);
+    const lineTotal = item.price * qty;
+    total += lineTotal;
+    return `<div class="cart-item"><span>${qty}× ${escapeHtml(item.name)}</span><span>${formatMoney(lineTotal)}</span></div>`;
+  }).join('');
+
+  cartBody.innerHTML = `
+    ${rows}
+    <div class="cart-total"><span>Total</span><span>${formatMoney(total)}</span></div>
+    <button class="btn full" style="margin-top:16px;" onclick="placeOrder()">
+      Place ${orderType === 'dine_in' ? 'dine-in' : 'takeaway'} order
+    </button>
+  `;
+}
+
+async function placeOrder(){
+  const items = Object.entries(cart).map(([menu_item_id, qty]) => ({ menu_item_id: Number(menu_item_id), qty }));
+  if (items.length === 0) return;
+  try{
+    await api('/api/orders', { method:'POST', body:{
+      restaurant_id: currentRestaurant.id,
+      order_type: orderType,
+      items
+    }});
+    showToast('Order placed!');
+    cart = {};
+    goOrders();
+  }catch(err){
+    showToast(err.message);
+  }
+}
+
+async function goOrders(){
+  view = 'orders';
+  renderTopbar('topbarContainer', tabsHtml());
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Loading your orders…</div>';
+  await refreshOrders();
+  if (ordersPoll) clearInterval(ordersPoll);
+  ordersPoll = setInterval(() => { if (view === 'orders') refreshOrders(); }, 8000);
+}
+
+async function refreshOrders(){
+  try{
+    const data = await api('/api/orders');
+    orders = data.orders;
+    renderOrders();
+  }catch(err){
+    document.getElementById('content').innerHTML = `<div class="error-box">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderOrders(){
+  const content = document.getElementById('content');
+  if (orders.length === 0){
+    content.innerHTML = `<div class="empty-state"><h3>No orders yet</h3><p>Browse restaurants and place your first order.</p></div>`;
+    return;
+  }
+  content.innerHTML = `
+    <h2 style="margin-bottom:18px;">My orders</h2>
+    ${orders.map(o => `
+      <div class="panel order-card">
+        <div class="top-row">
+          <div>
+            <div class="oid mono">ORDER #${o.id}</div>
+            <h4>${escapeHtml(o.restaurant_name)}</h4>
+            <div class="sub">${o.order_type === 'dine_in' ? 'Dine-in' : 'Takeaway'} · ${formatTime(o.created_at)}</div>
+          </div>
+          <span class="status-pill status-${o.status}">${o.status.replace('_',' ')}</span>
+        </div>
+        <div class="order-items">
+          ${o.items.map(i => `${i.qty}× ${escapeHtml(i.name)}`).join(' · ')}
+        </div>
+        <div class="cart-total" style="border-top:none; padding-top:0;">
+          <span>Total</span><span>${formatMoney(o.total)}</span>
+        </div>
+      </div>
+    `).join('')}
+  `;
+}
+
+init();
+</script>
+</body>
+</html>

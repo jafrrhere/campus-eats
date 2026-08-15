@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Campus Eats — Vendor dashboard</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<div id="topbarContainer"></div>
+
+<main class="page">
+  <div class="wrap" id="content">
+    <div class="loading">Loading…</div>
+  </div>
+</main>
+
+<script src="/common.js"></script>
+<script>
+requireRestaurant();
+
+let view = 'orders'; // 'orders' | 'menu'
+let orders = [];
+let menu = [];
+let restaurant = Auth.getUser().restaurant;
+let ordersPoll = null;
+
+const NEXT_STATUS = {
+  placed: { next: 'accepted', label: 'Accept order' },
+  accepted: { next: 'preparing', label: 'Start preparing' },
+  preparing: { next: 'ready', label: 'Mark ready' },
+  ready: { next: 'completed', label: 'Mark completed' },
+};
+
+function tabsHtml(){
+  return `
+    <button class="${view==='orders'?'active':''}" onclick="goOrders()">Incoming orders</button>
+    <button class="${view==='menu'?'active':''}" onclick="goMenu()">Menu management</button>
+  `;
+}
+
+async function init(){
+  renderTopbar('topbarContainer', tabsHtml());
+  await goOrders();
+}
+
+/* ---------------- Orders tab ---------------- */
+
+async function goOrders(){
+  view = 'orders';
+  renderTopbar('topbarContainer', tabsHtml());
+  await refreshOrders();
+  if (ordersPoll) clearInterval(ordersPoll);
+  ordersPoll = setInterval(() => { if (view === 'orders') refreshOrders(); }, 6000);
+}
+
+async function refreshOrders(){
+  const content = document.getElementById('content');
+  try{
+    const data = await api('/api/orders');
+    orders = data.orders;
+    renderOrders();
+  }catch(err){
+    content.innerHTML = `<div class="error-box">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderOrders(){
+  const content = document.getElementById('content');
+  const active = orders.filter(o => !['completed','cancelled'].includes(o.status));
+  const past = orders.filter(o => ['completed','cancelled'].includes(o.status));
+
+  const orderCard = (o) => {
+    const action = NEXT_STATUS[o.status];
+    return `
+      <div class="panel order-card">
+        <div class="top-row">
+          <div>
+            <div class="oid mono">ORDER #${o.id}</div>
+            <h4>${escapeHtml(o.customer_name)}</h4>
+            <div class="sub">${o.order_type === 'dine_in' ? 'Dine-in' : 'Takeaway'} · ${formatTime(o.created_at)}</div>
+          </div>
+          <span class="status-pill status-${o.status}">${o.status.replace('_',' ')}</span>
+        </div>
+        <div class="order-items">
+          ${o.items.map(i => `${i.qty}× ${escapeHtml(i.name)}`).join(' · ')}
+          ${o.note ? `<br><em>Note: ${escapeHtml(o.note)}</em>` : ''}
+        </div>
+        <div class="cart-total" style="border-top:none; padding-top:0;">
+          <span>Total</span><span>${formatMoney(o.total)}</span>
+        </div>
+        ${action || o.status === 'placed' ? `
+          <div class="order-actions">
+            ${action ? `<button class="btn small" onclick="setStatus(${o.id}, '${action.next}')">${action.label}</button>` : ''}
+            ${!['completed','cancelled'].includes(o.status) ? `<button class="btn small danger" onclick="setStatus(${o.id}, 'cancelled')">Cancel</button>` : ''}
+          </div>
+        ` : ''}
+      </div>
+    `;
+  };
+
+  content.innerHTML = `
+    <h2 style="margin-bottom:18px;">Incoming orders</h2>
+    ${active.length === 0 ? `<div class="empty-state"><h3>No active orders</h3><p>New orders will show up here automatically.</p></div>` : active.map(orderCard).join('')}
+    ${past.length > 0 ? `
+      <h3 style="margin:30px 0 14px; font-size:1.1rem; color:var(--ink-soft);">History</h3>
+      ${past.slice(0,10).map(orderCard).join('')}
+    ` : ''}
+  `;
+}
+
+async function setStatus(orderId, status){
+  try{
+    await api('/api/orders/' + orderId, { method:'PATCH', body:{ status } });
+    showToast('Order updated');
+    refreshOrders();
+  }catch(err){
+    showToast(err.message);
+  }
+}
+
+/* ---------------- Menu tab ---------------- */
+
+async function goMenu(){
+  view = 'menu';
+  renderTopbar('topbarContainer', tabsHtml());
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Loading menu…</div>';
+  try{
+    const data = await api('/api/restaurants/' + restaurant.id);
+    menu = data.menu;
+    restaurant = data.restaurant;
+    renderMenu();
+  }catch(err){
+    content.innerHTML = `<div class="error-box">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderMenu(){
+  const content = document.getElementById('content');
+  content.innerHTML = `
+    <div class="detail-header">
+      <h2>Menu management</h2>
+      <button class="btn outline small" onclick="toggleOpen()">
+        ${restaurant.is_open ? 'Mark restaurant closed' : 'Mark restaurant open'}
+      </button>
+    </div>
+    <p style="color:var(--ink-soft); margin-bottom:24px;">
+      Currently <strong>${restaurant.is_open ? 'open' : 'closed'}</strong> for orders.
+    </p>
+
+    <div class="grid-2">
+      <div>
+        ${menu.length === 0 ? `<div class="empty-state"><h3>No items yet</h3><p>Add your first menu item using the form.</p></div>` : `
+          <div class="menu-list">
+            ${menu.map(item => `
+              <div class="menu-row">
+                <div class="info">
+                  <div class="name-row">
+                    <span class="veg-dot ${item.veg ? '' : 'nonveg'}"></span>
+                    <strong>${escapeHtml(item.name)}</strong>
+                  </div>
+                  <div class="price">${formatMoney(item.price)} · ${escapeHtml(item.category||'General')}</div>
+                </div>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <button class="btn small outline" onclick="toggleAvailable(${item.id}, ${item.available ? 0 : 1})">
+                    ${item.available ? 'Mark 86\'d' : 'Mark available'}
+                  </button>
+                  <button class="btn small danger" onclick="deleteItem(${item.id})">Delete</button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+
+      <div>
+        <div class="panel">
+          <h3 style="font-size:1.05rem; margin-bottom:14px;">Add menu item</h3>
+          <form id="addItemForm">
+            <div class="field">
+              <label for="itName">Item name</label>
+              <input type="text" id="itName" required placeholder="e.g. Paneer Roll">
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="itPrice">Price (₹)</label>
+                <input type="number" id="itPrice" required min="1" step="1">
+              </div>
+              <div class="field">
+                <label for="itCategory">Category</label>
+                <input type="text" id="itCategory" placeholder="e.g. Snacks">
+              </div>
+            </div>
+            <div class="field">
+              <label for="itVeg">Type</label>
+              <select id="itVeg">
+                <option value="1">Vegetarian</option>
+                <option value="0">Non-vegetarian</option>
+              </select>
+            </div>
+            <button type="submit" class="btn full">Add item</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('addItemForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try{
+      await api('/api/menu-items', { method:'POST', body:{
+        name: document.getElementById('itName').value.trim(),
+        price: Number(document.getElementById('itPrice').value),
+        category: document.getElementById('itCategory').value.trim() || 'General',
+        veg: document.getElementById('itVeg').value === '1'
+      }});
+      showToast('Item added');
+      goMenu();
+    }catch(err){
+      showToast(err.message);
+    }
+  });
+}
+
+async function toggleAvailable(itemId, available){
+  try{
+    await api('/api/menu-items/' + itemId, { method:'PUT', body:{ available: !!available } });
+    goMenu();
+  }catch(err){ showToast(err.message); }
+}
+
+async function deleteItem(itemId){
+  if (!confirm('Remove this item from the menu?')) return;
+  try{
+    await api('/api/menu-items/' + itemId, { method:'DELETE' });
+    showToast('Item removed');
+    goMenu();
+  }catch(err){ showToast(err.message); }
+}
+
+async function toggleOpen(){
+  try{
+    const data = await api('/api/restaurants/me', { method:'PUT', body:{ is_open: !restaurant.is_open } });
+    restaurant = data.restaurant;
+    renderMenu();
+  }catch(err){ showToast(err.message); }
+}
+
+init();
+</script>
+</body>
+</html>

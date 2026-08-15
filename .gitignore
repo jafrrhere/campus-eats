@@ -1,0 +1,4 @@
+backend/campus_eats.db
+__pycache__/
+*.pyc
+.DS_Store

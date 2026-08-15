@@ -1,0 +1,11 @@
+# Render "Blueprint" — lets Render auto-configure the service if you use
+# "New +" -> "Blueprint" and point it at this repo, instead of setting the
+# fields by hand. See DEPLOY.md for the manual steps (also works fine).
+services:
+  - type: web
+    name: campus-eats
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: "echo 'no build step needed'"
+    startCommand: "python3 app.py"

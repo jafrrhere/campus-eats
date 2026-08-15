@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Campus Eats — Sign in</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<div class="auth-shell">
+  <div class="auth-card">
+    <div class="auth-brand">
+      <div class="logo">Campus Eats</div>
+      <p>Order ahead from cafes &amp; messes on campus — dine in or grab &amp; go.</p>
+    </div>
+
+    <div class="panel">
+      <div class="role-switch">
+        <button id="roleCustomerBtn" class="active" onclick="setRole('customer')">I'm a student / teacher</button>
+        <button id="roleRestaurantBtn" onclick="setRole('restaurant')">I run a cafe / mess</button>
+      </div>
+
+      <div class="mode-switch">
+        <button id="modeLoginBtn" class="active" onclick="setMode('login')">Log in</button>
+        <button id="modeSignupBtn" onclick="setMode('signup')">Sign up</button>
+      </div>
+
+      <div id="errorBox" class="error-box" style="display:none;"></div>
+
+      <!-- LOGIN FORM (shared) -->
+      <form id="loginForm">
+        <div class="field">
+          <label for="loginEmail">Email</label>
+          <input type="email" id="loginEmail" required placeholder="you@campus.edu">
+        </div>
+        <div class="field">
+          <label for="loginPassword">Password</label>
+          <input type="password" id="loginPassword" required placeholder="••••••••">
+        </div>
+        <button type="submit" class="btn full">Log in</button>
+      </form>
+
+      <!-- SIGNUP FORM: customer -->
+      <form id="signupCustomerForm" style="display:none;">
+        <div class="field">
+          <label for="scName">Full name</label>
+          <input type="text" id="scName" required placeholder="Aisha Khan">
+        </div>
+        <div class="field">
+          <label for="scRole">I am a</label>
+          <select id="scRole">
+            <option value="student">Student</option>
+            <option value="teacher">Teacher</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="scEmail">Campus email</label>
+          <input type="email" id="scEmail" required placeholder="you@campus.edu">
+        </div>
+        <div class="field">
+          <label for="scPassword">Password</label>
+          <input type="password" id="scPassword" required minlength="6" placeholder="At least 6 characters">
+        </div>
+        <button type="submit" class="btn full">Create account</button>
+      </form>
+
+      <!-- SIGNUP FORM: restaurant -->
+      <form id="signupRestaurantForm" style="display:none;">
+        <div class="field">
+          <label for="srOwnerName">Your name</label>
+          <input type="text" id="srOwnerName" required placeholder="Manager / owner name">
+        </div>
+        <div class="field">
+          <label for="srEmail">Contact email</label>
+          <input type="email" id="srEmail" required placeholder="cafe@campus.edu">
+        </div>
+        <div class="field">
+          <label for="srPassword">Password</label>
+          <input type="password" id="srPassword" required minlength="6" placeholder="At least 6 characters">
+        </div>
+        <div class="field">
+          <label for="srName">Cafe / mess name</label>
+          <input type="text" id="srName" required placeholder="e.g. Cafe Mocha">
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="srType">Type</label>
+            <select id="srType">
+              <option value="cafe">Cafe</option>
+              <option value="mess">Mess</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="srLocation">Location on campus</label>
+            <input type="text" id="srLocation" placeholder="e.g. Student Center">
+          </div>
+        </div>
+        <div class="field">
+          <label for="srDescription">Short description</label>
+          <input type="text" id="srDescription" placeholder="What you serve, in a few words">
+        </div>
+        <button type="submit" class="btn full">Register cafe / mess</button>
+      </form>
+
+      <div class="demo-note">
+        Demo logins (password: <code>password123</code>) — Student: <code>student@campus.edu</code> · Teacher: <code>teacher@campus.edu</code> · Restaurant: <code>mocha@campus.edu</code>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/common.js"></script>
+<script>
+  let currentRole = 'customer'; // 'customer' | 'restaurant'
+  let currentMode = 'login';    // 'login' | 'signup'
+
+  // If already logged in, skip straight to the right dashboard
+  (function bootRedirect(){
+    if (Auth.getToken() && Auth.getUser()){
+      window.location.href = Auth.isRestaurant() ? '/restaurant.html' : '/customer.html';
+    }
+  })();
+
+  function setRole(role){
+    currentRole = role;
+    document.getElementById('roleCustomerBtn').classList.toggle('active', role === 'customer');
+    document.getElementById('roleRestaurantBtn').classList.toggle('active', role === 'restaurant');
+    render();
+  }
+
+  function setMode(mode){
+    currentMode = mode;
+    document.getElementById('modeLoginBtn').classList.toggle('active', mode === 'login');
+    document.getElementById('modeSignupBtn').classList.toggle('active', mode === 'signup');
+    render();
+  }
+
+  function render(){
+    hideError();
+    document.getElementById('loginForm').style.display = currentMode === 'login' ? 'block' : 'none';
+    document.getElementById('signupCustomerForm').style.display = (currentMode === 'signup' && currentRole === 'customer') ? 'block' : 'none';
+    document.getElementById('signupRestaurantForm').style.display = (currentMode === 'signup' && currentRole === 'restaurant') ? 'block' : 'none';
+  }
+
+  function showError(msg){
+    const box = document.getElementById('errorBox');
+    box.textContent = msg;
+    box.style.display = 'block';
+  }
+  function hideError(){
+    document.getElementById('errorBox').style.display = 'none';
+  }
+
+  function afterAuth(data){
+    Auth.setSession(data.token, data.user);
+    window.location.href = data.user.role === 'restaurant' ? '/restaurant.html' : '/customer.html';
+  }
+
+  document.getElementById('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    hideError();
+    try{
+      const data = await api('/api/login', { auth:false, method:'POST', body:{
+        email: document.getElementById('loginEmail').value.trim(),
+        password: document.getElementById('loginPassword').value
+      }});
+      afterAuth(data);
+    }catch(err){ showError(err.message); }
+  });
+
+  document.getElementById('signupCustomerForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    hideError();
+    try{
+      const data = await api('/api/signup', { auth:false, method:'POST', body:{
+        name: document.getElementById('scName').value.trim(),
+        role: document.getElementById('scRole').value,
+        email: document.getElementById('scEmail').value.trim(),
+        password: document.getElementById('scPassword').value
+      }});
+      afterAuth(data);
+    }catch(err){ showError(err.message); }
+  });
+
+  document.getElementById('signupRestaurantForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    hideError();
+    try{
+      const data = await api('/api/signup', { auth:false, method:'POST', body:{
+        name: document.getElementById('srOwnerName').value.trim(),
+        role: 'restaurant',
+        email: document.getElementById('srEmail').value.trim(),
+        password: document.getElementById('srPassword').value,
+        restaurant_name: document.getElementById('srName').value.trim(),
+        restaurant_type: document.getElementById('srType').value,
+        location: document.getElementById('srLocation').value.trim(),
+        description: document.getElementById('srDescription').value.trim()
+      }});
+      afterAuth(data);
+    }catch(err){ showError(err.message); }
+  });
+
+  render();
+</script>
+</body>
+</html>
