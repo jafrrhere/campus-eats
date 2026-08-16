@@ -5,8 +5,7 @@ A self-contained REST API + static file server for a campus food-ordering app.
 
 Built with ONLY the Python standard library (http.server, sqlite3, json,
 hashlib, urllib) so it runs anywhere with just `python3 app.py` — no pip
-install required for the core app. That makes it easy to run on a lab
-machine or submit as a college project.
+install required for the core app.
 
 Optional integrations (off by default, enabled via environment variables):
   - Razorpay test-mode payments  -> RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET
@@ -20,8 +19,10 @@ Run:
     -> open http://localhost:8000 in your browser
 
 Data is stored in backend/campus_eats.db (SQLite). This update changes the
-schema (delivery orders, payments, reviews, images) — delete that file to
-get a clean re-seeded database rather than trying to migrate an old one.
+schema again (weekly menus, specials, walk-in billing, order numbers,
+scheduling) — delete that file to get a clean re-seeded database.
+See RULES.md for the business rules encoded in this file, and
+ARCHITECTURE.md for how the pieces fit together.
 """
 
 import http.server
@@ -36,26 +37,47 @@ import hmac
 import base64
 import uuid
 import mimetypes
+import posixpath
 import urllib.parse
 import urllib.request
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # --------------------------------------------------------------------------
 # Config / paths
 # --------------------------------------------------------------------------
 
-# Free hosts (e.g. Render) assign a port at runtime via the PORT env var —
-# fall back to 8000 for running locally.
 PORT = int(os.environ.get("PORT", 8000))
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_dotenv(path):
+    """Tiny stdlib-only .env loader — no python-dotenv dependency needed.
+    Real environment variables (e.g. ones Render sets) always win over the
+    file, via setdefault. Silently does nothing if the file isn't there."""
+    if not os.path.isfile(path):
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, value)
+
+
+load_dotenv(os.path.join(BACKEND_DIR, ".env"))
 DB_PATH = os.path.join(BACKEND_DIR, "campus_eats.db")
 FRONTEND_DIR = os.path.abspath(os.path.join(BACKEND_DIR, "..", "frontend"))
 
 VALID_CUSTOMER_ROLES = ("student", "teacher")
-VALID_ORDER_TYPES = ("dine_in", "takeaway", "delivery")
-VALID_STATUSES = ("placed", "accepted", "preparing", "ready", "completed", "cancelled")
+VALID_ORDER_TYPES = ("dine_in", "takeaway", "delivery", "walk_in")
+VALID_STATUSES = ("scheduled", "placed", "accepted", "preparing", "ready", "completed", "cancelled")
 STATUS_TRANSITIONS = {
+    "scheduled": {"placed", "accepted", "cancelled"},
     "placed": {"accepted", "cancelled"},
     "accepted": {"preparing", "cancelled"},
     "preparing": {"ready", "cancelled"},
@@ -63,6 +85,7 @@ STATUS_TRANSITIONS = {
     "completed": set(),
     "cancelled": set(),
 }
+DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 MAX_UPLOAD_BYTES = 6 * 1024 * 1024  # 6MB
 
@@ -91,8 +114,17 @@ def get_db():
     return conn
 
 
+def now_dt():
+    return datetime.now(timezone.utc)
+
+
 def now_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return now_dt().isoformat(timespec="seconds")
+
+
+def today_weekday():
+    """0=Monday .. 6=Sunday, matching DAY_NAMES. Uses server (UTC) date."""
+    return now_dt().weekday()
 
 
 def init_db():
@@ -109,6 +141,8 @@ def init_db():
             created_at TEXT NOT NULL
         );
 
+        -- 'type' is cafe/mess; weekly_menu_enabled only ever gets set for messes
+        -- (enforced in the route, not the schema, so it stays simple to change later).
         CREATE TABLE IF NOT EXISTS restaurants (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL UNIQUE REFERENCES users(id),
@@ -117,9 +151,12 @@ def init_db():
             location TEXT,
             description TEXT,
             is_open INTEGER NOT NULL DEFAULT 1,
-            image_url TEXT
+            image_url TEXT,
+            weekly_menu_enabled INTEGER NOT NULL DEFAULT 0
         );
 
+        -- day_of_week: NULL = shown every day. 0-6 (Mon-Sun) = only shown on that
+        -- day, used when the owning restaurant has weekly_menu_enabled = 1.
         CREATE TABLE IF NOT EXISTS menu_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
@@ -128,15 +165,20 @@ def init_db():
             category TEXT DEFAULT 'General',
             veg INTEGER NOT NULL DEFAULT 1,
             available INTEGER NOT NULL DEFAULT 1,
-            image_url TEXT
+            image_url TEXT,
+            day_of_week INTEGER,
+            is_special INTEGER NOT NULL DEFAULT 0
         );
 
-        -- order_type is validated in Python (VALID_ORDER_TYPES) rather than a
-        -- SQL CHECK constraint, so adding new order types later never requires
-        -- a schema migration.
+        -- order_type / status are validated in Python (see VALID_ORDER_TYPES /
+        -- VALID_STATUSES) rather than SQL CHECK constraints, so adding new
+        -- values later never requires a schema migration.
+        -- customer_id is nullable to support walk-in/offline billing, which
+        -- has no linked customer account.
         CREATE TABLE IF NOT EXISTS orders (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            customer_id INTEGER NOT NULL REFERENCES users(id),
+            order_number INTEGER NOT NULL,
+            customer_id INTEGER REFERENCES users(id),
             restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
             order_type TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'placed',
@@ -146,6 +188,7 @@ def init_db():
             payment_status TEXT NOT NULL DEFAULT 'unpaid',
             razorpay_order_id TEXT,
             razorpay_payment_id TEXT,
+            scheduled_for TEXT,
             note TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -212,43 +255,51 @@ def seed_demo_data(conn):
         )
         return cur.lastrowid
 
-    def make_restaurant(owner_id, name, type_, location, description):
+    def make_restaurant(owner_id, name, type_, location, description, weekly_menu_enabled=0):
         cur.execute(
-            "INSERT INTO restaurants (user_id, name, type, location, description) VALUES (?,?,?,?,?)",
-            (owner_id, name, type_, location, description),
+            "INSERT INTO restaurants (user_id, name, type, location, description, weekly_menu_enabled) VALUES (?,?,?,?,?,?)",
+            (owner_id, name, type_, location, description, weekly_menu_enabled),
         )
         return cur.lastrowid
 
-    def make_item(rid, name, price, category, veg=1, available=1):
+    def make_item(rid, name, price, category, veg=1, available=1, day_of_week=None, is_special=0):
         cur.execute(
-            "INSERT INTO menu_items (restaurant_id, name, price, category, veg, available) VALUES (?,?,?,?,?,?)",
-            (rid, name, price, category, veg, available),
+            """INSERT INTO menu_items (restaurant_id, name, price, category, veg, available, day_of_week, is_special)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (rid, name, price, category, veg, available, day_of_week, is_special),
         )
 
     # demo customer accounts
     student_id = make_user("Aisha Khan", "student@campus.edu", "password123", "student")
     make_user("Dr. Rao", "teacher@campus.edu", "password123", "teacher")
 
-    # Cafe Mocha
+    # Cafe Mocha — regular fixed menu, one item marked as today's special
     owner1 = make_user("Cafe Mocha Owner", "mocha@campus.edu", "password123", "restaurant")
     r1 = make_restaurant(owner1, "Cafe Mocha", "cafe", "Student Center, Ground Floor", "Coffee, quick bites & sandwiches.")
     make_item(r1, "Cappuccino", 60, "Beverages")
-    make_item(r1, "Cold Coffee", 80, "Beverages")
+    make_item(r1, "Cold Coffee", 80, "Beverages", is_special=1)
     make_item(r1, "Veg Grilled Sandwich", 90, "Snacks")
     make_item(r1, "Chicken Sandwich", 120, "Snacks", veg=0)
     make_item(r1, "French Fries", 70, "Snacks")
     make_item(r1, "Chocolate Brownie", 65, "Desserts")
 
-    # Main Mess
+    # Main Mess — weekly menu ON, different items each day of the week
     owner2 = make_user("Main Mess Owner", "mainmess@campus.edu", "password123", "restaurant")
-    r2 = make_restaurant(owner2, "Main Mess", "mess", "Hostel Block A", "Daily thali & staple meals for students.")
-    make_item(r2, "Veg Thali", 90, "Meals")
-    make_item(r2, "Dal Rice", 60, "Meals")
-    make_item(r2, "Chicken Curry + Rice", 130, "Meals", veg=0)
-    make_item(r2, "Curd Rice", 50, "Meals")
-    make_item(r2, "Roti (2 pc)", 20, "Sides")
+    r2 = make_restaurant(owner2, "Main Mess", "mess", "Hostel Block A", "Daily thali & staple meals for students.", weekly_menu_enabled=1)
+    weekly_plan = {
+        0: [("Veg Thali", 90, "Meals", 1), ("Dal Rice", 60, "Meals", 1)],                      # Monday
+        1: [("Chicken Curry + Rice", 130, "Meals", 0), ("Roti (2 pc)", 20, "Sides", 1)],        # Tuesday
+        2: [("Veg Thali", 90, "Meals", 1), ("Curd Rice", 50, "Meals", 1)],                      # Wednesday
+        3: [("Rajma Chawal", 85, "Meals", 1), ("Roti (2 pc)", 20, "Sides", 1)],                 # Thursday
+        4: [("Egg Curry + Rice", 100, "Meals", 0), ("Dal Rice", 60, "Meals", 1)],                # Friday
+        5: [("Chole Bhature", 95, "Meals", 1), ("Curd Rice", 50, "Meals", 1)],                  # Saturday
+        6: [("Sunday Special Biryani", 140, "Meals", 0), ("Raita", 30, "Sides", 1)],            # Sunday
+    }
+    for day_idx, items in weekly_plan.items():
+        for i, (name, price, category, veg) in enumerate(items):
+            make_item(r2, name, price, category, veg=veg, day_of_week=day_idx, is_special=(1 if day_idx == 6 and i == 0 else 0))
 
-    # South Court Cafe
+    # South Court Cafe — regular fixed menu
     owner3 = make_user("South Court Owner", "southcourt@campus.edu", "password123", "restaurant")
     r3 = make_restaurant(owner3, "South Court Cafe", "cafe", "Academic Block C, Near Library", "Dosas, idlis & filter coffee.")
     make_item(r3, "Masala Dosa", 70, "South Indian")
@@ -256,12 +307,12 @@ def seed_demo_data(conn):
     make_item(r3, "Filter Coffee", 30, "Beverages")
     make_item(r3, "Veg Uttapam", 65, "South Indian")
 
-    # a couple of demo completed orders + reviews so ratings aren't empty on first run
+    # a demo completed order + review so ratings aren't empty on first run
     cur.execute(
-        """INSERT INTO orders (customer_id, restaurant_id, order_type, status, total, delivery_charge,
+        """INSERT INTO orders (order_number, customer_id, restaurant_id, order_type, status, total, delivery_charge,
                                 payment_status, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
-        (student_id, r1, "dine_in", "completed", 140, 0, "paid", now_iso(), now_iso()),
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (1, student_id, r1, "dine_in", "completed", 140, 0, "paid", now_iso(), now_iso()),
     )
     demo_order_id = cur.lastrowid
     cur.execute(
@@ -281,7 +332,6 @@ def seed_demo_data(conn):
 # --------------------------------------------------------------------------
 
 def razorpay_create_order(amount_rupees, receipt):
-    """Create a Razorpay order (test or live mode, depending on which keys are set)."""
     url = "https://api.razorpay.com/v1/orders"
     payload = json.dumps({
         "amount": int(round(amount_rupees * 100)),  # paise
@@ -304,7 +354,6 @@ def verify_razorpay_signature(razorpay_order_id, razorpay_payment_id, razorpay_s
 
 
 def cloudinary_upload(file_bytes, filename, content_type):
-    """Unsigned upload — only needs a cloud name + an unsigned upload preset, no secret key involved."""
     boundary = uuid.uuid4().hex
     parts = []
     parts.append(
@@ -330,7 +379,6 @@ def cloudinary_upload(file_bytes, filename, content_type):
 
 
 def parse_multipart_form(content_type_header, body):
-    """Minimal multipart/form-data parser (stdlib only) — enough for a single-file upload form."""
     if not content_type_header or "multipart/form-data" not in content_type_header:
         return {}
     boundary = None
@@ -370,7 +418,7 @@ def parse_multipart_form(content_type_header, body):
 
 
 # --------------------------------------------------------------------------
-# Request helpers
+# Domain helpers
 # --------------------------------------------------------------------------
 
 def user_public_dict(row, restaurant=None):
@@ -383,13 +431,12 @@ def user_public_dict(row, restaurant=None):
 def get_user_by_token(conn, token):
     if not token:
         return None
-    row = conn.execute(
+    return conn.execute(
         """SELECT users.* FROM sessions
            JOIN users ON users.id = sessions.user_id
            WHERE sessions.token = ?""",
         (token,),
     ).fetchone()
-    return row
 
 
 def restaurant_rating_summary(conn, restaurant_id):
@@ -399,6 +446,75 @@ def restaurant_rating_summary(conn, restaurant_id):
     count = row["c"] or 0
     avg = round(row["a"], 1) if row["a"] is not None else None
     return avg, count
+
+
+def crowd_info(conn, restaurant_id, is_open):
+    """
+    Rough live "how busy is it" estimate built from three signals:
+      - current backlog: orders that are in the kitchen pipeline right now
+      - recent throughput: how many orders this place has finished in the
+        last 30 minutes (a stand-in for "orders completed per minute")
+      - a conservative fallback rate so a quiet morning doesn't produce a
+        divide-by-zero / infinite wait
+    See RULES.md for the exact thresholds and formula.
+    """
+    if not is_open:
+        return {"level": "offline", "label": "⚫ Offline", "wait_minutes": None}
+
+    active = conn.execute(
+        "SELECT COUNT(*) c FROM orders WHERE restaurant_id=? AND status IN ('placed','accepted','preparing','ready')",
+        (restaurant_id,),
+    ).fetchone()["c"]
+
+    window_start = (now_dt() - timedelta(minutes=30)).isoformat(timespec="seconds")
+    completed_recent = conn.execute(
+        "SELECT COUNT(*) c FROM orders WHERE restaurant_id=? AND status='completed' AND updated_at >= ?",
+        (restaurant_id, window_start),
+    ).fetchone()["c"]
+
+    rate_per_min = completed_recent / 30.0
+    if rate_per_min <= 0:
+        rate_per_min = 0.15  # conservative fallback: ~1 order finished every ~7 minutes
+
+    wait_minutes = max(2, min(45, round(active / rate_per_min))) if active > 0 else 0
+
+    if active <= 2:
+        level, label = "low", "🟢 Low crowd"
+    elif active <= 5:
+        level, label = "moderate", "🟡 Moderate crowd"
+    else:
+        level, label = "busy", "🔴 Very busy"
+
+    return {"level": level, "label": label, "wait_minutes": wait_minutes}
+
+
+def next_order_number(conn, restaurant_id):
+    """Per-restaurant, resets daily — like a token/counter number, not the DB row id."""
+    today_str = now_dt().date().isoformat()
+    row = conn.execute(
+        "SELECT COUNT(*) c FROM orders WHERE restaurant_id=? AND substr(created_at,1,10)=?",
+        (restaurant_id, today_str),
+    ).fetchone()
+    return row["c"] + 1
+
+
+def promote_due_scheduled_orders(conn, restaurant_id=None):
+    """Lazily flips 'scheduled' orders to 'placed' once their scheduled time arrives.
+    Called at the top of read routes instead of running a background thread —
+    simple and sufficient at this scale (see ARCHITECTURE.md)."""
+    if restaurant_id is not None:
+        conn.execute(
+            """UPDATE orders SET status='placed', updated_at=?
+               WHERE status='scheduled' AND restaurant_id=? AND scheduled_for IS NOT NULL AND scheduled_for <= ?""",
+            (now_iso(), restaurant_id, now_iso()),
+        )
+    else:
+        conn.execute(
+            """UPDATE orders SET status='placed', updated_at=?
+               WHERE status='scheduled' AND scheduled_for IS NOT NULL AND scheduled_for <= ?""",
+            (now_iso(), now_iso()),
+        )
+    conn.commit()
 
 
 class ApiError(Exception):
@@ -411,7 +527,7 @@ class ApiError(Exception):
 # HTTP handler
 # --------------------------------------------------------------------------
 
-ROUTES = []  # list of (method, regex, handler_name)
+ROUTES = []
 
 
 def route(method, pattern):
@@ -425,9 +541,7 @@ def route(method, pattern):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    server_version = "CampusEats/2.0"
-
-    # ---- low level helpers ----
+    server_version = "CampusEats/3.0"
 
     def _send_json(self, status, data):
         body = json.dumps(data).encode("utf-8")
@@ -490,7 +604,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         self._send_json(502, {"error": f"Upstream service error: {detail[:300]}"})
                     except urllib.error.URLError as e:
                         self._send_json(502, {"error": f"Could not reach upstream service: {e.reason}"})
-                    except Exception as e:  # pragma: no cover - safety net
+                    except Exception as e:  # pragma: no cover
                         self._send_json(500, {"error": f"Server error: {e}"})
                     finally:
                         conn.close()
@@ -508,9 +622,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/":
             path = "/index.html"
 
-        # URL paths always use forward slashes, regardless of OS — normalize
-        # with posixpath first, THEN build an OS-appropriate filesystem path.
-        import posixpath
         normalized = posixpath.normpath(path).lstrip("/")
         parts = [p for p in normalized.split("/") if p not in ("", ".", "..")]
 
@@ -534,8 +645,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-
-    # ---- HTTP verbs ----
 
     def do_GET(self):
         self._dispatch("GET")
@@ -574,6 +683,8 @@ def get_config(self, conn, query):
         "razorpay_key_id": RAZORPAY_KEY_ID if RAZORPAY_ENABLED else None,
         "cloudinary_enabled": CLOUDINARY_ENABLED,
         "delivery_charge": DELIVERY_CHARGE,
+        "day_names": DAY_NAMES,
+        "today_index": today_weekday(),
     })
 
 
@@ -675,6 +786,7 @@ def me(self, conn, query):
 
 @route("GET", r"/api/restaurants")
 def list_restaurants(self, conn, query):
+    promote_due_scheduled_orders(conn)
     rows = conn.execute(
         """SELECT r.*, COUNT(m.id) AS item_count
            FROM restaurants r
@@ -688,18 +800,30 @@ def list_restaurants(self, conn, query):
         avg, count = restaurant_rating_summary(conn, r["id"])
         d["avg_rating"] = avg
         d["review_count"] = count
+        d["crowd"] = crowd_info(conn, r["id"], r["is_open"])
         out.append(d)
     self._send_json(200, {"restaurants": out})
 
 
 @route("GET", r"/api/restaurants/(\d+)")
 def get_restaurant(self, conn, query, rid):
+    promote_due_scheduled_orders(conn, rid)
     r = conn.execute("SELECT * FROM restaurants WHERE id = ?", (rid,)).fetchone()
     if not r:
         raise ApiError(404, "Restaurant not found")
-    items = conn.execute(
+
+    all_items = conn.execute(
         "SELECT * FROM menu_items WHERE restaurant_id = ? ORDER BY category, name", (rid,)
     ).fetchall()
+
+    weekly_menu = None
+    today_idx = today_weekday()
+    if r["weekly_menu_enabled"]:
+        menu = [dict(i) for i in all_items if i["day_of_week"] == today_idx]
+        weekly_menu = {DAY_NAMES[d]: [dict(i) for i in all_items if i["day_of_week"] == d] for d in range(7)}
+    else:
+        menu = [dict(i) for i in all_items]
+
     reviews = conn.execute(
         """SELECT reviews.*, users.name AS customer_name
            FROM reviews JOIN users ON users.id = reviews.customer_id
@@ -712,9 +836,12 @@ def get_restaurant(self, conn, query, rid):
     d = dict(r)
     d["avg_rating"] = avg
     d["review_count"] = count
+    d["crowd"] = crowd_info(conn, rid, r["is_open"])
     self._send_json(200, {
         "restaurant": d,
-        "menu": [dict(i) for i in items],
+        "menu": menu,
+        "weekly_menu": weekly_menu,
+        "today_label": DAY_NAMES[today_idx] if r["weekly_menu_enabled"] else None,
         "reviews": [dict(rv) for rv in reviews],
     })
 
@@ -732,9 +859,17 @@ def update_my_restaurant(self, conn, query):
     description = body.get("description", r["description"])
     is_open = int(bool(body.get("is_open", r["is_open"])))
     image_url = body.get("image_url", r["image_url"])
+
+    weekly_menu_enabled = r["weekly_menu_enabled"]
+    if "weekly_menu_enabled" in body:
+        wanted = bool(body["weekly_menu_enabled"])
+        if wanted and r["type"] != "mess":
+            raise ApiError(400, "Weekly menu is only available for messes")
+        weekly_menu_enabled = int(wanted)
+
     conn.execute(
-        "UPDATE restaurants SET name=?, location=?, description=?, is_open=?, image_url=? WHERE id=?",
-        (name, location, description, is_open, image_url, r["id"]),
+        "UPDATE restaurants SET name=?, location=?, description=?, is_open=?, image_url=?, weekly_menu_enabled=? WHERE id=?",
+        (name, location, description, is_open, image_url, weekly_menu_enabled, r["id"]),
     )
     conn.commit()
     updated = conn.execute("SELECT * FROM restaurants WHERE id = ?", (r["id"],)).fetchone()
@@ -758,15 +893,24 @@ def create_menu_item(self, conn, query):
     category = (body.get("category") or "General").strip()
     veg = 1 if body.get("veg", True) else 0
     available = 1 if body.get("available", True) else 0
+    is_special = 1 if body.get("is_special", False) else 0
     image_url = body.get("image_url")
+
+    day_of_week = None
+    if r["weekly_menu_enabled"]:
+        day_of_week = body.get("day_of_week")
+        if day_of_week is None or not (0 <= int(day_of_week) <= 6):
+            raise ApiError(400, "day_of_week (0=Monday..6=Sunday) is required for weekly-menu messes")
+        day_of_week = int(day_of_week)
 
     if not name or price <= 0:
         raise ApiError(400, "name and a positive price are required")
 
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO menu_items (restaurant_id, name, price, category, veg, available, image_url) VALUES (?,?,?,?,?,?,?)",
-        (r["id"], name, price, category, veg, available, image_url),
+        """INSERT INTO menu_items (restaurant_id, name, price, category, veg, available, image_url, day_of_week, is_special)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (r["id"], name, price, category, veg, available, image_url, day_of_week, is_special),
     )
     conn.commit()
     item = conn.execute("SELECT * FROM menu_items WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -788,7 +932,18 @@ def update_menu_item(self, conn, query, item_id):
     category = body.get("category", item["category"])
     veg = int(bool(body.get("veg", item["veg"])))
     available = int(bool(body.get("available", item["available"])))
+    is_special = int(bool(body.get("is_special", item["is_special"])))
     image_url = body.get("image_url", item["image_url"])
+
+    day_of_week = item["day_of_week"]
+    if r["weekly_menu_enabled"]:
+        if "day_of_week" in body and body["day_of_week"] is not None:
+            d = int(body["day_of_week"])
+            if not (0 <= d <= 6):
+                raise ApiError(400, "day_of_week must be 0-6 (Monday-Sunday)")
+            day_of_week = d
+    else:
+        day_of_week = None
 
     try:
         price = float(price)
@@ -798,8 +953,9 @@ def update_menu_item(self, conn, query, item_id):
         raise ApiError(400, "name and a positive price are required")
 
     conn.execute(
-        "UPDATE menu_items SET name=?, price=?, category=?, veg=?, available=?, image_url=? WHERE id=?",
-        (name, price, category, veg, available, image_url, item_id),
+        """UPDATE menu_items SET name=?, price=?, category=?, veg=?, available=?, image_url=?, day_of_week=?, is_special=?
+           WHERE id=?""",
+        (name, price, category, veg, available, image_url, day_of_week, is_special, item_id),
     )
     conn.commit()
     updated = conn.execute("SELECT * FROM menu_items WHERE id = ?", (item_id,)).fetchone()
@@ -854,10 +1010,11 @@ def upload_image(self, conn, query):
 
 def _full_order(conn, order_id):
     o = conn.execute(
-        """SELECT orders.*, restaurants.name AS restaurant_name, users.name AS customer_name
+        """SELECT orders.*, restaurants.name AS restaurant_name,
+                  COALESCE(users.name, 'Walk-in customer') AS customer_name
            FROM orders
            JOIN restaurants ON restaurants.id = orders.restaurant_id
-           JOIN users ON users.id = orders.customer_id
+           LEFT JOIN users ON users.id = orders.customer_id
            WHERE orders.id = ?""",
         (order_id,),
     ).fetchone()
@@ -867,6 +1024,33 @@ def _full_order(conn, order_id):
     d["items"] = [dict(i) for i in items]
     d["review"] = dict(review) if review else None
     return d
+
+
+def _resolve_and_validate_items(conn, restaurant, items_payload):
+    """Shared by online orders and offline/walk-in billing."""
+    if not items_payload:
+        raise ApiError(400, "Order must include at least one item")
+
+    weekly_on = bool(restaurant["weekly_menu_enabled"])
+    today_idx = today_weekday()
+
+    items_total = 0.0
+    resolved = []
+    for entry in items_payload:
+        mid = entry.get("menu_item_id")
+        qty = int(entry.get("qty", 1))
+        if qty <= 0:
+            raise ApiError(400, "Item quantity must be positive")
+        mi = conn.execute(
+            "SELECT * FROM menu_items WHERE id = ? AND restaurant_id = ?", (mid, restaurant["id"])
+        ).fetchone()
+        if not mi or not mi["available"]:
+            raise ApiError(400, f"Item {mid} is not available")
+        if weekly_on and mi["day_of_week"] is not None and mi["day_of_week"] != today_idx:
+            raise ApiError(400, f"{mi['name']} isn't on today's menu")
+        items_total += mi["price"] * qty
+        resolved.append((mi, qty))
+    return resolved, items_total
 
 
 @route("POST", r"/api/orders")
@@ -879,46 +1063,46 @@ def create_order(self, conn, query):
     order_type = body.get("order_type")
     note = (body.get("note") or "").strip()
     delivery_address = (body.get("delivery_address") or "").strip()
+    scheduled_for_raw = (body.get("scheduled_for") or "").strip()
     items = body.get("items") or []
 
-    if order_type not in VALID_ORDER_TYPES:
+    if order_type not in ("dine_in", "takeaway", "delivery"):
         raise ApiError(400, "order_type must be 'dine_in', 'takeaway' or 'delivery'")
     if order_type == "delivery" and not delivery_address:
         raise ApiError(400, "delivery_address is required for delivery orders")
-    if not items:
-        raise ApiError(400, "Order must include at least one item")
 
     restaurant = conn.execute("SELECT * FROM restaurants WHERE id = ?", (restaurant_id,)).fetchone()
     if not restaurant:
         raise ApiError(404, "Restaurant not found")
     if not restaurant["is_open"]:
-        raise ApiError(400, "This restaurant is currently closed")
+        raise ApiError(400, "This restaurant is currently offline")
 
-    items_total = 0.0
-    resolved_items = []
-    for entry in items:
-        mid = entry.get("menu_item_id")
-        qty = int(entry.get("qty", 1))
-        if qty <= 0:
-            raise ApiError(400, "Item quantity must be positive")
-        mi = conn.execute(
-            "SELECT * FROM menu_items WHERE id = ? AND restaurant_id = ?", (mid, restaurant_id)
-        ).fetchone()
-        if not mi or not mi["available"]:
-            raise ApiError(400, f"Item {mid} is not available")
-        items_total += mi["price"] * qty
-        resolved_items.append((mi, qty))
+    resolved_items, items_total = _resolve_and_validate_items(conn, restaurant, items)
+
+    scheduled_for = None
+    status = "placed"
+    if scheduled_for_raw:
+        try:
+            parsed = datetime.fromisoformat(scheduled_for_raw)
+        except ValueError:
+            raise ApiError(400, "scheduled_for must be a valid date/time")
+        compare_now = datetime.now(parsed.tzinfo) if parsed.tzinfo else datetime.now()
+        if parsed <= compare_now:
+            raise ApiError(400, "Scheduled time must be in the future")
+        scheduled_for = scheduled_for_raw
+        status = "scheduled"
 
     delivery_charge = DELIVERY_CHARGE if order_type == "delivery" else 0.0
     total = items_total + delivery_charge
+    order_number = next_order_number(conn, restaurant_id)
 
     cur = conn.cursor()
     cur.execute(
-        """INSERT INTO orders (customer_id, restaurant_id, order_type, status, total, delivery_charge,
-                                delivery_address, payment_status, note, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        (user["id"], restaurant_id, order_type, "placed", total, delivery_charge,
-         delivery_address or None, "unpaid", note, now_iso(), now_iso()),
+        """INSERT INTO orders (order_number, customer_id, restaurant_id, order_type, status, total, delivery_charge,
+                                delivery_address, payment_status, scheduled_for, note, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (order_number, user["id"], restaurant_id, order_type, status, total, delivery_charge,
+         delivery_address or None, "unpaid", scheduled_for, note, now_iso(), now_iso()),
     )
     order_id = cur.lastrowid
     for mi, qty in resolved_items:
@@ -943,11 +1127,43 @@ def create_order(self, conn, query):
                 "currency": rp_order["currency"],
             }
         except Exception:
-            # Payment step just won't be offered for this order — the order itself
-            # is still placed, so a flaky Razorpay call never blocks ordering.
-            pass
+            pass  # order still stands, just no payment step offered for it
 
     self._send_json(201, response)
+
+
+@route("POST", r"/api/offline-orders")
+def create_offline_order(self, conn, query):
+    """Counter/walk-in billing for a restaurant's own in-person customers.
+    Completed immediately (paid + served on the spot) — see RULES.md."""
+    user = self._auth_user(conn)
+    self._require_role(user, "restaurant")
+    r = conn.execute("SELECT * FROM restaurants WHERE user_id = ?", (user["id"],)).fetchone()
+    if not r:
+        raise ApiError(400, "No restaurant profile linked to this account")
+
+    body = self._read_json_body()
+    items = body.get("items") or []
+    note = (body.get("note") or "").strip()
+
+    resolved_items, items_total = _resolve_and_validate_items(conn, r, items)
+    order_number = next_order_number(conn, r["id"])
+
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO orders (order_number, customer_id, restaurant_id, order_type, status, total, delivery_charge,
+                                payment_status, note, created_at, updated_at)
+           VALUES (?,NULL,?,?,?,?,0,?,?,?,?)""",
+        (order_number, r["id"], "walk_in", "completed", items_total, "paid", note, now_iso(), now_iso()),
+    )
+    order_id = cur.lastrowid
+    for mi, qty in resolved_items:
+        cur.execute(
+            "INSERT INTO order_items (order_id, menu_item_id, name, price, qty) VALUES (?,?,?,?,?)",
+            (order_id, mi["id"], mi["name"], mi["price"], qty),
+        )
+    conn.commit()
+    self._send_json(201, {"order": _full_order(conn, order_id)})
 
 
 @route("POST", r"/api/orders/(\d+)/verify-payment")
@@ -983,11 +1199,13 @@ def verify_payment(self, conn, query, order_id):
 def list_orders(self, conn, query):
     user = self._auth_user(conn)
     if user["role"] in VALID_CUSTOMER_ROLES:
+        promote_due_scheduled_orders(conn)
         rows = conn.execute("SELECT id FROM orders WHERE customer_id = ? ORDER BY id DESC", (user["id"],)).fetchall()
     elif user["role"] == "restaurant":
         r = conn.execute("SELECT * FROM restaurants WHERE user_id = ?", (user["id"],)).fetchone()
         if not r:
             raise ApiError(400, "No restaurant profile linked to this account")
+        promote_due_scheduled_orders(conn, r["id"])
         rows = conn.execute(
             "SELECT id FROM orders WHERE restaurant_id = ? ORDER BY id DESC", (r["id"],)
         ).fetchall()
@@ -1087,14 +1305,14 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Campus Eats server running at http://localhost:{PORT}")
     print(f"Database file: {DB_PATH}")
-    print(f"Razorpay payments: {'ENABLED (test/live keys set)' if RAZORPAY_ENABLED else 'disabled (no keys set)'}")
+    print(f"Razorpay payments: {'ENABLED' if RAZORPAY_ENABLED else 'disabled (no keys set)'}")
     print(f"Cloudinary uploads: {'ENABLED' if CLOUDINARY_ENABLED else 'disabled (no cloud name / preset set)'}")
     print(f"Delivery charge: {DELIVERY_CHARGE}")
     print("Demo accounts (password: password123):")
     print("  student@campus.edu   (student)")
     print("  teacher@campus.edu   (teacher)")
     print("  mocha@campus.edu     (restaurant — Cafe Mocha)")
-    print("  mainmess@campus.edu  (restaurant — Main Mess)")
+    print("  mainmess@campus.edu  (restaurant — Main Mess, weekly menu ON)")
     print("  southcourt@campus.edu (restaurant — South Court Cafe)")
     try:
         server.serve_forever()

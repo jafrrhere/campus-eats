@@ -137,6 +137,27 @@ function starsHtml(avg, count){
   return `<span class="stars">${s}</span><span class="stars-num">${avg.toFixed(1)}${count != null ? ` (${count})` : ''}</span>`;
 }
 
+function crowdBadgeHtml(crowd){
+  if (!crowd) return '';
+  if (crowd.level === 'offline') return `<span class="crowd-badge crowd-offline">${crowd.label}</span>`;
+  const waitText = crowd.wait_minutes ? ` · ~${crowd.wait_minutes} min wait` : '';
+  return `<span class="crowd-badge crowd-${crowd.level}">${crowd.label}${waitText}</span>`;
+}
+
+function scheduledForDisplay(iso){
+  try{
+    const d = new Date(iso);
+    return d.toLocaleString(undefined, { weekday:'short', hour:'2-digit', minute:'2-digit', day:'2-digit', month:'short' });
+  }catch(e){ return iso; }
+}
+
+// value usable directly in an <input type="datetime-local" min="..."> / as its value
+function localDatetimeValue(offsetMinutes){
+  const d = new Date(Date.now() + (offsetMinutes||0)*60000);
+  const pad = n => String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function renderTopbar(containerId, extraTabsHtml){
   const user = Auth.getUser();
   if (!user) return;

@@ -20,15 +20,20 @@
 <script>
 requireRestaurant();
 
-let view = 'orders'; // 'orders' | 'menu'
+let view = 'orders'; // 'orders' | 'menu' | 'billing'
 let orders = [];
-let menu = [];
+let menu = [];              // today's/flat menu (from GET /api/restaurants/:id -> data.menu)
+let weeklyMenu = null;       // full week dict, only when weekly_menu_enabled
+let dayNames = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
+let selectedDay = null;      // index 0-6, used only in weekly mode
 let restaurant = Auth.getUser().restaurant;
 let ordersPoll = null;
-let config = { cloudinary_enabled: false };
+let config = { cloudinary_enabled: false, day_names: dayNames, today_index: 0 };
 let pendingItemImageUrl = null;
+let billingCart = {};
 
 const NEXT_STATUS = {
+  scheduled: { next: 'placed', label: 'Move to queue now' },
   placed: { next: 'accepted', label: 'Accept order' },
   accepted: { next: 'preparing', label: 'Start preparing' },
   preparing: { next: 'ready', label: 'Mark ready' },
@@ -39,12 +44,17 @@ function tabsHtml(){
   return `
     <button class="${view==='orders'?'active':''}" onclick="goOrders()">Incoming orders</button>
     <button class="${view==='menu'?'active':''}" onclick="goMenu()">Menu management</button>
+    <button class="${view==='billing'?'active':''}" onclick="goBilling()">Bill a walk-in</button>
   `;
 }
 
 async function init(){
   renderTopbar('topbarContainer', tabsHtml());
-  try{ config = await getConfig(); }catch(e){ /* defaults above */ }
+  try{
+    config = await getConfig();
+    dayNames = config.day_names;
+    selectedDay = config.today_index;
+  }catch(e){}
   await goOrders();
 }
 
@@ -76,14 +86,16 @@ function renderOrders(){
 
   const orderCard = (o) => {
     const action = NEXT_STATUS[o.status];
-    const typeLabel = o.order_type === 'dine_in' ? 'Dine-in' : o.order_type === 'takeaway' ? 'Takeaway' : 'Delivery';
+    const typeLabel = o.order_type === 'dine_in' ? 'Dine-in' : o.order_type === 'takeaway' ? 'Takeaway' : o.order_type === 'delivery' ? 'Delivery' : 'Walk-in';
+    const scheduleLine = o.scheduled_for ? `<div class="sub">Scheduled for ${scheduledForDisplay(o.scheduled_for)}</div>` : '';
     return `
       <div class="panel order-card">
         <div class="top-row">
           <div>
-            <div class="oid mono">ORDER #${o.id}</div>
+            <div class="oid mono">ORDER #${o.order_number}</div>
             <h4>${escapeHtml(o.customer_name)}</h4>
-            <div class="sub">${typeLabel} · ${formatTime(o.created_at)}${o.delivery_address ? ` · ${escapeHtml(o.delivery_address)}` : ''}</div>
+            <div class="sub"><span class="order-type-badge">${typeLabel}</span> · ${formatTime(o.created_at)}${o.delivery_address ? ` · ${escapeHtml(o.delivery_address)}` : ''}</div>
+            ${scheduleLine}
           </div>
           <span class="status-pill status-${o.status}">${o.status.replace('_',' ')}</span>
         </div>
@@ -98,7 +110,7 @@ function renderOrders(){
             <span class="pay-badge pay-${o.payment_status}">${o.payment_status}</span>
           </span>
         </div>
-        ${action || o.status === 'placed' ? `
+        ${action || o.status === 'scheduled' ? `
           <div class="order-actions">
             ${action ? `<button class="btn small" onclick="setStatus(${o.id}, '${action.next}')">${action.label}</button>` : ''}
             ${!['completed','cancelled'].includes(o.status) ? `<button class="btn small danger" onclick="setStatus(${o.id}, 'cancelled')">Cancel</button>` : ''}
@@ -128,7 +140,7 @@ async function setStatus(orderId, status){
   }
 }
 
-/* ---------------- Menu tab ---------------- */
+/* ---------------- Menu management tab ---------------- */
 
 async function goMenu(){
   view = 'menu';
@@ -138,7 +150,9 @@ async function goMenu(){
   try{
     const data = await api('/api/restaurants/' + restaurant.id);
     menu = data.menu;
+    weeklyMenu = data.weekly_menu;
     restaurant = data.restaurant;
+    if (selectedDay === null) selectedDay = config.today_index;
     pendingItemImageUrl = null;
     renderMenu();
   }catch(err){
@@ -160,56 +174,96 @@ function uploadBoxHtml(currentUrl, inputId, previewId){
   `;
 }
 
+function currentEditableItems(){
+  if (restaurant.weekly_menu_enabled && weeklyMenu){
+    return weeklyMenu[dayNames[selectedDay]] || [];
+  }
+  return menu;
+}
+
+function menuItemRowHtml(item){
+  return `
+    <div class="menu-row">
+      <div class="menu-row-inner">
+        ${item.image_url ? `<img class="thumb" src="${escapeHtml(item.image_url)}">` : ''}
+        <div class="info">
+          <div class="name-row">
+            <span class="veg-dot ${item.veg ? '' : 'nonveg'}"></span>
+            <strong>${escapeHtml(item.name)}</strong>
+            ${item.is_special ? '<span class="special-badge">Special</span>' : ''}
+          </div>
+          <div class="price">${formatMoney(item.price)} · ${escapeHtml(item.category||'General')}</div>
+        </div>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <button class="btn small outline" onclick="toggleSpecial(${item.id}, ${item.is_special ? 0 : 1})">
+          ${item.is_special ? 'Remove special' : '⭐ Mark special'}
+        </button>
+        <button class="btn small outline" onclick="toggleAvailable(${item.id}, ${item.available ? 0 : 1})">
+          ${item.available ? "Mark 86'd" : 'Mark available'}
+        </button>
+        <button class="btn small danger" onclick="deleteItem(${item.id})">Delete</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderMenu(){
   const content = document.getElementById('content');
+  const isMess = restaurant.type === 'mess';
+  const items = currentEditableItems();
+
   content.innerHTML = `
     <div class="detail-header">
       <h2>Menu management</h2>
       <button class="btn outline small" onclick="toggleOpen()">
-        ${restaurant.is_open ? 'Mark restaurant closed' : 'Mark restaurant open'}
+        ${restaurant.is_open ? 'Go offline' : 'Go back online'}
       </button>
     </div>
-    <p style="color:var(--ink-soft); margin-bottom:8px;">
-      Currently <strong>${restaurant.is_open ? 'open' : 'closed'}</strong> for orders.
+    <p style="color:var(--ink-soft); margin-bottom:8px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+      <span>Currently <strong>${restaurant.is_open ? 'online' : 'offline'}</strong></span>
       ${starsHtml(restaurant.avg_rating, restaurant.review_count)}
+      ${crowdBadgeHtml(restaurant.crowd)}
     </p>
 
-    <div class="panel" style="margin-bottom:26px;">
+    <div class="panel" style="margin-bottom:20px;">
       <h3 style="font-size:1.0rem; margin-bottom:12px;">Restaurant photo</h3>
       ${uploadBoxHtml(restaurant.image_url, 'restaurantImageInput', 'restaurantPreview')}
     </div>
 
+    ${isMess ? `
+      <div class="panel" style="margin-bottom:26px;">
+        <div class="weekly-toggle-row">
+          <div>
+            <strong>Weekly menu</strong>
+            <div class="hint">Set different items for each day of the week — customers automatically see today's items.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="weeklyToggle" ${restaurant.weekly_menu_enabled ? 'checked' : ''} onchange="toggleWeeklyMenu(this.checked)">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+    ` : ''}
+
+    ${restaurant.weekly_menu_enabled ? `
+      <div class="day-tabs">
+        ${dayNames.map((d, idx) => `
+          <button class="${idx===selectedDay?'active':''} ${idx===config.today_index?'today':''}" onclick="selectDay(${idx})">${d}${idx===config.today_index ? ' (today)' : ''}</button>
+        `).join('')}
+      </div>
+    ` : ''}
+
     <div class="grid-2">
       <div>
-        ${menu.length === 0 ? `<div class="empty-state"><h3>No items yet</h3><p>Add your first menu item using the form.</p></div>` : `
-          <div class="menu-list">
-            ${menu.map(item => `
-              <div class="menu-row">
-                <div class="menu-row-inner">
-                  ${item.image_url ? `<img class="thumb" src="${escapeHtml(item.image_url)}">` : ''}
-                  <div class="info">
-                    <div class="name-row">
-                      <span class="veg-dot ${item.veg ? '' : 'nonveg'}"></span>
-                      <strong>${escapeHtml(item.name)}</strong>
-                    </div>
-                    <div class="price">${formatMoney(item.price)} · ${escapeHtml(item.category||'General')}</div>
-                  </div>
-                </div>
-                <div style="display:flex; gap:8px; align-items:center;">
-                  <button class="btn small outline" onclick="toggleAvailable(${item.id}, ${item.available ? 0 : 1})">
-                    ${item.available ? 'Mark 86\'d' : 'Mark available'}
-                  </button>
-                  <button class="btn small danger" onclick="deleteItem(${item.id})">Delete</button>
-                </div>
-              </div>
-            `).join('')}
-          </div>
+        ${items.length === 0 ? `<div class="empty-state"><h3>No items yet</h3><p>${restaurant.weekly_menu_enabled ? `Nothing set for ${dayNames[selectedDay]} yet.` : 'Add your first menu item using the form.'}</p></div>` : `
+          <div class="menu-list">${items.map(menuItemRowHtml).join('')}</div>
         `}
       </div>
 
       <div>
         <div class="panel">
-          <h3 style="font-size:1.05rem; margin-bottom:14px;">Add menu item</h3>
+          <h3 style="font-size:1.05rem; margin-bottom:14px;">Add menu item${restaurant.weekly_menu_enabled ? ` — ${dayNames[selectedDay]}` : ''}</h3>
           <form id="addItemForm">
             <div class="field">
               <label for="itName">Item name</label>
@@ -225,12 +279,17 @@ function renderMenu(){
                 <input type="text" id="itCategory" placeholder="e.g. Snacks">
               </div>
             </div>
-            <div class="field">
-              <label for="itVeg">Type</label>
-              <select id="itVeg">
-                <option value="1">Vegetarian</option>
-                <option value="0">Non-vegetarian</option>
-              </select>
+            <div class="field-row">
+              <div class="field">
+                <label for="itVeg">Type</label>
+                <select id="itVeg">
+                  <option value="1">Vegetarian</option>
+                  <option value="0">Non-vegetarian</option>
+                </select>
+              </div>
+              <div class="field">
+                <label><input type="checkbox" id="itSpecial"> Today's special</label>
+              </div>
             </div>
             <div class="field">
               <label>Photo</label>
@@ -258,19 +317,39 @@ function renderMenu(){
   document.getElementById('addItemForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     try{
-      await api('/api/menu-items', { method:'POST', body:{
+      const body = {
         name: document.getElementById('itName').value.trim(),
         price: Number(document.getElementById('itPrice').value),
         category: document.getElementById('itCategory').value.trim() || 'General',
         veg: document.getElementById('itVeg').value === '1',
+        is_special: document.getElementById('itSpecial').checked,
         image_url: pendingItemImageUrl
-      }});
+      };
+      if (restaurant.weekly_menu_enabled) body.day_of_week = selectedDay;
+      await api('/api/menu-items', { method:'POST', body });
       showToast('Item added');
       goMenu();
     }catch(err){
       showToast(err.message);
     }
   });
+}
+
+function selectDay(idx){
+  selectedDay = idx;
+  renderMenu();
+}
+
+async function toggleWeeklyMenu(enabled){
+  try{
+    const data = await api('/api/restaurants/me', { method:'PUT', body:{ weekly_menu_enabled: enabled } });
+    restaurant = data.restaurant;
+    showToast(enabled ? 'Weekly menu turned on' : 'Weekly menu turned off');
+    goMenu();
+  }catch(err){
+    showToast(err.message);
+    goMenu();
+  }
 }
 
 function wireImageInput(inputId, previewId, onUploaded){
@@ -309,6 +388,13 @@ async function toggleAvailable(itemId, available){
   }catch(err){ showToast(err.message); }
 }
 
+async function toggleSpecial(itemId, special){
+  try{
+    await api('/api/menu-items/' + itemId, { method:'PUT', body:{ is_special: !!special } });
+    goMenu();
+  }catch(err){ showToast(err.message); }
+}
+
 async function deleteItem(itemId){
   if (!confirm('Remove this item from the menu?')) return;
   try{
@@ -324,6 +410,111 @@ async function toggleOpen(){
     restaurant = data.restaurant;
     renderMenu();
   }catch(err){ showToast(err.message); }
+}
+
+/* ---------------- Billing (walk-in) tab ---------------- */
+
+async function goBilling(){
+  view = 'billing';
+  renderTopbar('topbarContainer', tabsHtml());
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Loading today\'s menu…</div>';
+  try{
+    const data = await api('/api/restaurants/' + restaurant.id);
+    menu = data.menu; // today's orderable items — exactly what a walk-in could actually be served
+    restaurant = data.restaurant;
+    billingCart = {};
+    renderBilling();
+  }catch(err){
+    content.innerHTML = `<div class="error-box">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderBilling(){
+  const content = document.getElementById('content');
+  const available = menu.filter(i => i.available);
+  content.innerHTML = `
+    <h2 style="margin-bottom:4px;">Bill a walk-in customer</h2>
+    <p style="color:var(--ink-soft); margin-bottom:22px;">For customers ordering and paying in person at the counter. This records the sale (useful for tracking crowd &amp; volume) and marks it paid immediately.</p>
+
+    <div class="billing-grid">
+      <div class="panel">
+        ${available.length === 0 ? `<div class="empty-state"><h3>No items available right now</h3></div>` : `
+          <div class="menu-list">
+            ${available.map(item => `
+              <div class="billing-item-row">
+                <div>
+                  <strong>${escapeHtml(item.name)}</strong>
+                  <div class="price">${formatMoney(item.price)}</div>
+                </div>
+                <div class="qty-control">
+                  <button onclick="changeBillingQty(${item.id}, -1)">−</button>
+                  <span class="qty">${billingCart[item.id] || 0}</span>
+                  <button onclick="changeBillingQty(${item.id}, 1)">+</button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+
+      <div>
+        <div class="panel cart-panel">
+          <h3 style="font-size:1.05rem; margin-bottom:14px;">Bill</h3>
+          <div id="billingCartBody"></div>
+        </div>
+      </div>
+    </div>
+  `;
+  renderBillingCart();
+}
+
+function changeBillingQty(itemId, delta){
+  const next = (billingCart[itemId] || 0) + delta;
+  if (next <= 0) delete billingCart[itemId];
+  else billingCart[itemId] = next;
+  renderBilling();
+}
+
+function renderBillingCart(){
+  const body = document.getElementById('billingCartBody');
+  const entries = Object.entries(billingCart);
+  if (entries.length === 0){
+    body.innerHTML = `<div class="cart-empty">Add items to start a bill.</div>`;
+    return;
+  }
+  let total = 0;
+  const rows = entries.map(([id, qty]) => {
+    const item = menu.find(i => i.id == id);
+    const lineTotal = item.price * qty;
+    total += lineTotal;
+    return `<div class="cart-item"><span>${qty}× ${escapeHtml(item.name)}</span><span>${formatMoney(lineTotal)}</span></div>`;
+  }).join('');
+  body.innerHTML = `
+    ${rows}
+    <div class="cart-total"><span>Total</span><span>${formatMoney(total)}</span></div>
+    <button class="btn full" style="margin-top:16px;" onclick="completeBill()">Mark paid &amp; complete</button>
+  `;
+}
+
+async function completeBill(){
+  const items = Object.entries(billingCart).map(([menu_item_id, qty]) => ({ menu_item_id: Number(menu_item_id), qty }));
+  if (items.length === 0) return;
+  try{
+    const data = await api('/api/offline-orders', { method:'POST', body:{ items } });
+    const order = data.order;
+    document.getElementById('content').innerHTML = `
+      <div class="panel receipt-confirm">
+        <div class="eyebrow" style="justify-content:center;">Bill complete</div>
+        <div class="num">Order #${order.order_number}</div>
+        <p style="color:var(--ink-soft);">${order.items.map(i => `${i.qty}× ${escapeHtml(i.name)}`).join(', ')}</p>
+        <h3 style="margin:14px 0;">${formatMoney(order.total)} — paid</h3>
+        <button class="btn" onclick="goBilling()">Bill another customer</button>
+      </div>
+    `;
+  }catch(err){
+    showToast(err.message);
+  }
 }
 
 init();

@@ -20,16 +20,22 @@
 <script>
 requireCustomer();
 
-let view = 'browse';        // 'browse' | 'menu' | 'orders'
+let view = 'browse';
 let restaurants = [];
 let currentRestaurant = null;
 let currentMenu = [];
+let currentWeeklyMenu = null;
+let todayLabel = null;
+let showWeeklyView = false;
 let currentReviews = [];
-let cart = {};              // menu_item_id -> qty
+let cart = {};
 let orderType = 'dine_in';
 let deliveryAddress = '';
+let scheduleEnabled = false;
+let scheduledFor = '';
 let orders = [];
 let ordersPoll = null;
+let restaurantsPoll = null;
 let config = { razorpay_enabled: false, delivery_charge: 25 };
 
 function tabsHtml(){
@@ -41,7 +47,7 @@ function tabsHtml(){
 
 async function init(){
   renderTopbar('topbarContainer', tabsHtml());
-  try{ config = await getConfig(); }catch(e){ /* fall back to defaults above */ }
+  try{ config = await getConfig(); }catch(e){}
   await goBrowse();
 }
 
@@ -57,6 +63,11 @@ async function goBrowse(){
   }catch(err){
     content.innerHTML = `<div class="error-box">${escapeHtml(err.message)}</div>`;
   }
+  if (restaurantsPoll) clearInterval(restaurantsPoll);
+  restaurantsPoll = setInterval(async () => {
+    if (view !== 'browse') return;
+    try{ const d = await api('/api/restaurants'); restaurants = d.restaurants; renderBrowse(); }catch(e){}
+  }, 15000);
 }
 
 function renderBrowse(){
@@ -72,14 +83,15 @@ function renderBrowse(){
       ${restaurants.map(r => `
         <div class="card rest-card ${r.is_open ? '' : 'closed'}" onclick="openRestaurant(${r.id})">
           <div class="top-strip art-bg" style="${r.image_url ? `background-image:url('${escapeHtml(r.image_url)}');` : ''}">
-            <span class="type-tag">${r.type}</span>
+            <span class="type-tag">${r.type}${r.weekly_menu_enabled ? ' · weekly menu' : ''}</span>
           </div>
           <div class="body">
             <h3>${escapeHtml(r.name)}</h3>
             <div class="loc">${escapeHtml(r.location || '')}</div>
             <div class="rating-row">${starsHtml(r.avg_rating, r.review_count)}</div>
+            <div style="margin-top:8px;">${crowdBadgeHtml(r.crowd)}</div>
             <div class="meta" style="margin-top:8px;">
-              <span class="status-dot"><span class="dot"></span> ${r.is_open ? 'Open now' : 'Closed'}</span>
+              <span class="status-dot"><span class="dot"></span> ${r.is_open ? 'Online' : 'Offline'}</span>
               <span>${r.item_count} items</span>
             </div>
           </div>
@@ -96,10 +108,15 @@ async function openRestaurant(id){
     const data = await api('/api/restaurants/' + id);
     currentRestaurant = data.restaurant;
     currentMenu = data.menu;
+    currentWeeklyMenu = data.weekly_menu;
+    todayLabel = data.today_label;
     currentReviews = data.reviews;
+    showWeeklyView = false;
     cart = {};
     orderType = 'dine_in';
     deliveryAddress = '';
+    scheduleEnabled = false;
+    scheduledFor = '';
     view = 'menu';
     renderMenu();
   }catch(err){
@@ -109,6 +126,7 @@ async function openRestaurant(id){
 
 function renderMenu(){
   const content = document.getElementById('content');
+  const specials = currentMenu.filter(i => i.is_special);
   const cats = [...new Set(currentMenu.map(i => i.category || 'General'))];
 
   content.innerHTML = `
@@ -116,11 +134,22 @@ function renderMenu(){
     <div class="detail-header">
       <div>
         <h2>${escapeHtml(currentRestaurant.name)}</h2>
-        <p style="color:var(--ink-soft); margin-top:4px;">${escapeHtml(currentRestaurant.location||'')} · ${currentRestaurant.is_open ? 'Open now' : 'Currently closed'}</p>
-        <div style="margin-top:8px;">${starsHtml(currentRestaurant.avg_rating, currentRestaurant.review_count)}</div>
+        <p style="color:var(--ink-soft); margin-top:4px;">${escapeHtml(currentRestaurant.location||'')} · ${currentRestaurant.is_open ? 'Online' : 'Currently offline'}</p>
+        <div style="margin-top:8px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+          ${starsHtml(currentRestaurant.avg_rating, currentRestaurant.review_count)}
+          ${crowdBadgeHtml(currentRestaurant.crowd)}
+        </div>
         ${currentRestaurant.description ? `<p style="color:var(--ink-soft); margin-top:8px; max-width:480px;">${escapeHtml(currentRestaurant.description)}</p>` : ''}
+        ${currentWeeklyMenu ? `
+          <div style="margin-top:10px;">
+            <span class="hint">Showing ${escapeHtml(todayLabel)}'s menu.</span>
+            <span class="back-link" style="margin-left:8px;" onclick="toggleWeeklyView()">${showWeeklyView ? 'Hide full week' : "View full week's menu →"}</span>
+          </div>
+        ` : ''}
       </div>
     </div>
+
+    ${showWeeklyView && currentWeeklyMenu ? weeklyMenuPreviewHtml() : ''}
 
     <div class="grid-2" style="margin-top:20px;">
       <div>
@@ -130,6 +159,23 @@ function renderMenu(){
           <button id="deliveryBtn" class="${orderType==='delivery'?'active':''}" onclick="setOrderType('delivery')">🛵 Delivery</button>
         </div>
         <div id="deliveryFieldWrap"></div>
+
+        <div class="schedule-box">
+          <label>
+            <input type="checkbox" id="scheduleToggle" ${scheduleEnabled ? 'checked' : ''} onchange="onScheduleToggle(this.checked)">
+            Schedule for later instead of ordering now
+          </label>
+          <div id="scheduleInputWrap"></div>
+        </div>
+
+        ${specials.length > 0 ? `
+          <div class="specials-panel">
+            <h3>⭐ Today's Specials</h3>
+            <div class="menu-list">
+              ${specials.map(item => menuRowHtml(item)).join('')}
+            </div>
+          </div>
+        ` : ''}
 
         <div class="menu-list">
           ${cats.map(cat => `
@@ -153,7 +199,30 @@ function renderMenu(){
     </div>
   `;
   renderDeliveryField();
+  renderScheduleField();
   renderCart();
+}
+
+function weeklyMenuPreviewHtml(){
+  const days = Object.keys(currentWeeklyMenu);
+  return `
+    <div class="panel" style="margin-top:16px;">
+      <h3 style="font-size:1rem; margin-bottom:14px;">This week at ${escapeHtml(currentRestaurant.name)}</h3>
+      ${days.map(day => `
+        <div style="margin-bottom:14px;">
+          <div class="menu-cat" style="margin:0 0 6px;">${day}${day === todayLabel ? ' (today)' : ''}</div>
+          ${currentWeeklyMenu[day].length === 0
+            ? `<div style="font-size:0.82rem; color:var(--ink-soft);">Nothing set for this day yet.</div>`
+            : currentWeeklyMenu[day].map(i => `<div style="font-size:0.85rem; padding:3px 0;">${escapeHtml(i.name)} — ${formatMoney(i.price)}${i.is_special ? '<span class="special-badge">Special</span>' : ''}</div>`).join('')}
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function toggleWeeklyView(){
+  showWeeklyView = !showWeeklyView;
+  renderMenu();
 }
 
 function reviewCardHtml(rv){
@@ -181,6 +250,7 @@ function menuRowHtml(item){
           <div class="name-row">
             <span class="veg-dot ${item.veg ? '' : 'nonveg'}"></span>
             <strong>${escapeHtml(item.name)}</strong>
+            ${item.is_special ? '<span class="special-badge">Special</span>' : ''}
           </div>
           <div class="price">${formatMoney(item.price)}</div>
           ${!item.available ? '<div class="unavailable-tag">Currently unavailable</div>' : ''}
@@ -219,6 +289,21 @@ function renderDeliveryField(){
   document.getElementById('deliveryAddr').addEventListener('input', (e) => { deliveryAddress = e.target.value; });
 }
 
+function onScheduleToggle(checked){
+  scheduleEnabled = checked;
+  if (!checked) scheduledFor = '';
+  renderScheduleField();
+}
+
+function renderScheduleField(){
+  const wrap = document.getElementById('scheduleInputWrap');
+  if (!scheduleEnabled){ wrap.innerHTML = ''; return; }
+  const min = localDatetimeValue(10); // at least 10 min from now
+  if (!scheduledFor) scheduledFor = min;
+  wrap.innerHTML = `<input type="datetime-local" id="scheduledForInput" min="${min}" value="${scheduledFor}">`;
+  document.getElementById('scheduledForInput').addEventListener('input', (e) => { scheduledFor = e.target.value; });
+}
+
 function changeQty(itemId, delta){
   const next = (cart[itemId] || 0) + delta;
   if (next <= 0) delete cart[itemId];
@@ -244,13 +329,15 @@ function renderCart(){
   const deliveryCharge = orderType === 'delivery' ? config.delivery_charge : 0;
   const total = itemsTotal + deliveryCharge;
   const typeLabel = orderType === 'dine_in' ? 'dine-in' : orderType === 'takeaway' ? 'takeaway' : 'delivery';
+  const scheduleNote = scheduleEnabled && scheduledFor ? `<div class="hint" style="margin-top:8px;">Scheduled for ${scheduledForDisplay(scheduledFor)}</div>` : '';
 
   cartBody.innerHTML = `
     ${rows}
     ${deliveryCharge > 0 ? `<div class="cart-item"><span>Delivery charge</span><span>${formatMoney(deliveryCharge)}</span></div>` : ''}
     <div class="cart-total"><span>Total</span><span>${formatMoney(total)}</span></div>
+    ${scheduleNote}
     <button class="btn full" style="margin-top:16px;" onclick="placeOrder()">
-      Place ${typeLabel} order
+      ${scheduleEnabled ? 'Schedule' : 'Place'} ${typeLabel} order
     </button>
   `;
 }
@@ -262,11 +349,16 @@ async function placeOrder(){
     showToast('Enter a delivery address first');
     return;
   }
+  if (scheduleEnabled && !scheduledFor){
+    showToast('Pick a time to schedule for');
+    return;
+  }
   try{
     const data = await api('/api/orders', { method:'POST', body:{
       restaurant_id: currentRestaurant.id,
       order_type: orderType,
       delivery_address: deliveryAddress,
+      scheduled_for: scheduleEnabled ? scheduledFor : null,
       items
     }});
     cart = {};
@@ -274,7 +366,7 @@ async function placeOrder(){
     if (data.razorpay){
       await payForOrder(data.order, data.razorpay);
     } else {
-      showToast('Order placed!');
+      showToast(scheduleEnabled ? 'Order scheduled!' : 'Order placed!');
     }
     goOrders();
   }catch(err){
@@ -295,7 +387,7 @@ async function payForOrder(order, razorpayInfo){
       amount: razorpayInfo.amount,
       currency: razorpayInfo.currency,
       name: 'Campus Eats',
-      description: `Order #${order.id} — ${order.restaurant_name}`,
+      description: `Order #${order.order_number} — ${order.restaurant_name}`,
       order_id: razorpayInfo.razorpay_order_id,
       handler: async function(response){
         try{
@@ -365,26 +457,24 @@ function renderOrders(){
     <h2 style="margin-bottom:18px;">My orders</h2>
     ${orders.map(orderCardHtml).join('')}
   `;
-
   orders.forEach(o => {
-    if (o.status === 'completed' && !o.review){
-      const form = document.getElementById(`reviewForm${o.id}`);
-      if (form) wireReviewForm(o.id);
-    }
+    if (o.status === 'completed' && !o.review) wireReviewForm(o.id);
   });
 }
 
 function orderCardHtml(o){
   const typeLabel = o.order_type === 'dine_in' ? 'Dine-in' : o.order_type === 'takeaway' ? 'Takeaway' : 'Delivery';
   const canPay = config.razorpay_enabled && o.payment_status === 'unpaid' && o.razorpay_order_id && !['cancelled'].includes(o.status);
+  const scheduleLine = o.scheduled_for ? `<div class="sub">Scheduled for ${scheduledForDisplay(o.scheduled_for)}</div>` : '';
 
   return `
     <div class="panel order-card">
       <div class="top-row">
         <div>
-          <div class="oid mono">ORDER #${o.id}</div>
+          <div class="oid mono">ORDER #${o.order_number}</div>
           <h4>${escapeHtml(o.restaurant_name)}</h4>
           <div class="sub">${typeLabel} · ${formatTime(o.created_at)}${o.delivery_address ? ` · ${escapeHtml(o.delivery_address)}` : ''}</div>
+          ${scheduleLine}
         </div>
         <span class="status-pill status-${o.status}">${o.status.replace('_',' ')}</span>
       </div>

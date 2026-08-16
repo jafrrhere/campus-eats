@@ -278,3 +278,52 @@ main.page{ padding:34px 0 80px; }
 .pay-badge{ font-family:'IBM Plex Mono', monospace; font-size:0.68rem; padding:4px 10px; border-radius:20px; }
 .pay-unpaid{ background:#FBEED6; color:#8A5A0F; }
 .pay-paid{ background:#DCEBDF; color:#1E5330; }
+
+/* ===== v3 additions: crowd, specials, weekly menu, scheduling, billing ===== */
+.crowd-badge{
+  font-family:'IBM Plex Mono', monospace; font-size:0.72rem; padding:4px 10px; border-radius:20px;
+  display:inline-block;
+}
+.crowd-low{ background:#E1F0E4; color:#2A6B3B; }
+.crowd-moderate{ background:#FBEED6; color:#8A5A0F; }
+.crowd-busy{ background:#FBE3E0; color:#9C3226; }
+.crowd-offline{ background:var(--paper-2); color:var(--ink-soft); }
+
+.special-badge{
+  font-family:'IBM Plex Mono', monospace; font-size:0.64rem; letter-spacing:0.04em; text-transform:uppercase;
+  background:var(--amber); color:#3A2A05; padding:2px 8px; border-radius:20px; margin-left:8px;
+}
+.specials-panel{ background:#FDF6E8; border:1px solid #EAD9A8; border-radius:8px; padding:16px 18px; margin-bottom:24px; }
+.specials-panel h3{ font-size:1rem; margin-bottom:10px; }
+
+.day-tabs{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:18px; }
+.day-tabs button{
+  font-size:0.78rem; padding:7px 12px; border-radius:20px; border:1px solid var(--line);
+  background:#fff; color:var(--ink-soft); cursor:pointer;
+}
+.day-tabs button.active{ background:var(--navy); color:#fff; border-color:var(--navy); }
+.day-tabs button.today{ border-color:var(--crimson); }
+
+.weekly-toggle-row{ display:flex; align-items:center; justify-content:space-between; gap:14px; padding:14px 0; }
+.switch{ position:relative; display:inline-block; width:42px; height:24px; flex-shrink:0; }
+.switch input{ opacity:0; width:0; height:0; }
+.switch .slider{ position:absolute; cursor:pointer; inset:0; background:var(--paper-2); border-radius:24px; transition:0.2s; }
+.switch .slider::before{ content:''; position:absolute; height:18px; width:18px; left:3px; bottom:3px; background:#fff; border-radius:50%; transition:0.2s; box-shadow:0 1px 3px rgba(0,0,0,0.3); }
+.switch input:checked + .slider{ background:var(--navy); }
+.switch input:checked + .slider::before{ transform:translateX(18px); }
+
+.schedule-box{ background:var(--paper-2); border-radius:var(--radius); padding:14px; margin:14px 0; }
+.schedule-box label{ display:flex; align-items:center; gap:8px; font-size:0.86rem; font-weight:500; cursor:pointer; }
+.schedule-box input[type=datetime-local]{ margin-top:10px; width:100%; padding:9px 11px; border:1px solid var(--line); border-radius:6px; font-family:inherit; }
+
+.status-scheduled{ background:#E8E4F5; color:#5138A0; }
+.order-type-badge{
+  font-family:'IBM Plex Mono', monospace; font-size:0.68rem; padding:3px 9px; border-radius:20px;
+  background:var(--paper-2); color:var(--ink-soft); text-transform:uppercase; letter-spacing:0.03em;
+}
+
+.billing-grid{ display:grid; grid-template-columns:1.3fr 1fr; gap:24px; align-items:flex-start; }
+@media (max-width:900px){ .billing-grid{ grid-template-columns:1fr; } }
+.billing-item-row{ display:flex; justify-content:space-between; align-items:center; padding:12px 0; border-bottom:1px solid var(--line); }
+.receipt-confirm{ text-align:center; padding:24px; }
+.receipt-confirm .num{ font-family:'Fraunces', serif; font-size:2.2rem; font-weight:700; margin:10px 0; }

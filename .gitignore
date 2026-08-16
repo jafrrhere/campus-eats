@@ -1,4 +1,5 @@
 backend/campus_eats.db
+backend/.env
 __pycache__/
 *.pyc
 .DS_Store

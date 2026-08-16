@@ -160,7 +160,22 @@ just quietly stays off; the app still works.
    your `CLOUDINARY_UPLOAD_PRESET`. (Unsigned means no API secret needs to
    sit on the server, which keeps this simple and free.)
 
-**Setting these locally (PowerShell), before `python3 app.py`:**
+**Setting these locally — the easy way: a `.env` file.**
+Copy `backend/.env.example` to `backend/.env` and fill in your values:
+```
+CLOUDINARY_CLOUD_NAME=your-cloud-name
+CLOUDINARY_UPLOAD_PRESET=your-preset-name
+RAZORPAY_KEY_ID=rzp_test_xxxxxxxx
+RAZORPAY_KEY_SECRET=xxxxxxxxxxxxxxxx
+```
+`app.py` loads this file automatically on startup (a few lines of plain
+Python — no extra package needed). **`backend/.env` is already listed in
+`.gitignore`**, so it never gets committed or pushed to GitHub — only the
+blank `.env.example` template is. This is the standard way to keep secrets
+out of source control: real values live in a file that stays on your
+machine only.
+
+**Alternative — setting them per PowerShell session instead:**
 ```powershell
 $env:RAZORPAY_KEY_ID="rzp_test_xxxxxxxx"
 $env:RAZORPAY_KEY_SECRET="xxxxxxxxxxxxxxxx"
@@ -170,6 +185,8 @@ python3 app.py
 ```
 These only last for that terminal session — set them again next time you
 open a new terminal, or use `setx` instead of `$env:` for them to persist.
+A real environment variable set this way always takes priority over
+anything in `.env`, if both happen to be set.
 
 **Setting these on Render:** your service's dashboard → **Environment** tab
 → Add Environment Variable, one per row → Save. Render redeploys
@@ -182,6 +199,69 @@ payments, reviews, images). **Delete your local `backend/campus_eats.db`**
 before running again, so it re-seeds cleanly — an old file from before this
 update will be missing the new columns and cause errors. On Render this
 happens automatically since the free tier has no persistent disk anyway.
+
+## v2 additions: delivery, payments, ratings, images
+
+- **Order types** are now Dine-in, Takeaway, or **Delivery** (with a delivery
+  address field). Only delivery orders get a delivery charge added — dine-in
+  and takeaway stay free. The charge amount is set by the `DELIVERY_CHARGE`
+  environment variable (defaults to ₹25).
+- **Payments** go through **Razorpay in test mode** — a real checkout flow
+  with no real money involved, using Razorpay's `rzp_test_...` keys. If
+  those keys aren't set as environment variables, the app just skips the
+  payment step entirely (orders still work, marked "unpaid" — treat that as
+  "pay at the counter" for the demo).
+- **Ratings & reviews**: once an order reaches `completed`, the customer who
+  placed it can leave a 1–5 star rating + optional comment. Restaurant cards
+  and detail pages show the average rating and review count.
+- **Photos** for a restaurant's profile and individual menu items, uploaded
+  from the vendor's own device, stored via a free **Cloudinary** account
+  (needed because Render's free tier has no persistent disk to save
+  uploaded files to directly).
+
+## v3 additions: weekly menus, specials, crowd, billing, scheduling
+
+- **Weekly menu (mess accounts only)**: a mess can turn on a toggle that
+  makes its menu different for each day of the week. Customers
+  automatically see today's items; a "View full week" link shows the whole
+  schedule. Cafes always show one fixed menu — the toggle isn't offered to
+  them. See `RULES.md` §8 for the exact rules.
+- **Today's specials**: any item (cafe or mess) can be flagged as a
+  special by its restaurant — shown in a dedicated block at the top of the
+  customer-facing menu. This is a manual toggle the restaurant turns on/off
+  themselves, not an automatic daily reset (`RULES.md` §9).
+- **Online/offline status**: the restaurant's existing open/closed toggle is
+  now framed as Online/Offline throughout the UI — offline restaurants
+  don't accept new online orders and show as offline to customers.
+- **Walk-in / offline billing**: restaurants get a "Bill a walk-in" tab —
+  a simple point-of-sale flow for in-person customers who didn't order
+  through the app. It records the sale (contributing to order history and
+  the crowd indicator) and marks it paid immediately, no customer account
+  needed.
+- **Live crowd indicator**: 🟢/🟡/🔴 badge + estimated wait time on every
+  restaurant, computed from current order backlog and recent completion
+  rate. Fully explained, formula and all, in `RULES.md` §5.
+- **Order numbers**: every order (online or walk-in) gets a friendly,
+  per-restaurant, per-day order number ("Order #7") separate from its
+  internal database id — resets each day automatically.
+- **Order scheduling**: dine-in, takeaway, and delivery orders can be
+  scheduled for a future time instead of placed immediately. Known
+  limitation: no timezone conversion — see `RULES.md` §6.
+
+New project docs, if you want the fuller picture beyond this README:
+- **`REQUIREMENTS.md`** — what the app is supposed to do, by actor.
+- **`ARCHITECTURE.md`** — how the pieces fit together, and *why* each major
+  decision was made (useful if you get asked "why didn't you use X" in a
+  review).
+- **`RULES.md`** — the exact business rules and formulas (status
+  transitions, crowd calculation, delivery charge logic, etc.) in one place.
+
+### Reminder: reset your database again after this update
+
+Same as before — the schema changed again (order numbers, scheduling,
+weekly menus, specials, walk-in orders). **Delete
+`backend/campus_eats.db`** before running locally. Render's free tier
+resets its storage on its own, so nothing to do there.
 
 ## Things to extend if you have time
 

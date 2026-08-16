@@ -62,6 +62,22 @@ over several days), see **"If you need real persistence"** at the bottom.
 That's it — no environment variables to set. The app already reads the
 `PORT` Render assigns automatically (falls back to 8000 for local runs).
 
+## Turning on payments / image uploads on the live site
+
+Your local `backend/.env` file **never reaches Render** — it's excluded by
+`.gitignore`, so it isn't part of what you `git push`. That's intentional:
+Render gets its own copy of each variable, entered directly in its
+dashboard, which is the standard place for secrets to live for a deployed
+app (never in the repo, not even a gitignored file that could theoretically
+be uploaded some other way by mistake).
+
+To turn on Razorpay/Cloudinary on the live site: your Render service →
+**Environment** tab → **Add Environment Variable**, one row per key
+(`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `CLOUDINARY_CLOUD_NAME`,
+`CLOUDINARY_UPLOAD_PRESET`, and optionally `DELIVERY_CHARGE`) → **Save
+Changes**. Render redeploys automatically once you save. Full instructions
+for getting each value for free are in `README.md`.
+
 ## If you need real persistence
 
 Two options, roughly in order of effort:
