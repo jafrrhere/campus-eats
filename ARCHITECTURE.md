@@ -19,13 +19,16 @@
  └───────────────────────────────────────────────┘
         │                              │
         ▼                              ▼
- ┌───────────────┐          ┌─────────────────────────┐
- │ SQLite file    │          │ External services         │
- │ campus_eats.db │          │ (optional, both free-tier)│
- └───────────────┘          │  - Razorpay (payments)     │
-                              │  - Cloudinary (images)     │
-                              └─────────────────────────┘
+ ┌────────────────────────┐  ┌─────────────────────────┐
+ │ Supabase PostgreSQL    │  │ External services       │
+ │ persistent app data    │  │ - Razorpay (payments)  │
+ │ via DATABASE_URL       │  │ - Cloudinary (images)  │
+ └────────────────────────┘  └─────────────────────────┘
 ```
+
+Supabase PostgreSQL is the application's persistent database. `DATABASE_URL`
+provides the connection string. The database schema is created and maintained
+manually in Supabase; `app.py` only performs application data operations.
 
 One process serves everything — there's no separate frontend build step,
 no reverse proxy, no ORM. That's a deliberate choice (see §5).
@@ -36,7 +39,7 @@ no reverse proxy, no ORM. That's a deliberate choice (see §5).
 2. If the path starts with `/api/`, it's matched against a table of
    `(method, regex, function)` routes registered via the `@route(...)`
    decorator — see the `ROUTES` list in `app.py`.
-3. The matched route function gets a fresh SQLite connection, does its
+3. The matched route function gets a fresh database connection, does its
    work, and calls `self._send_json(status, data)`.
 4. Anything else (a `GET` for `/`, `/customer.html`, `/style.css`, ...) is
    served as a static file straight from `frontend/`.
@@ -70,13 +73,38 @@ Simpler to reason about, and completely fine at this scale — see §5.
 
 ## 4. Data model
 
+### 4a. Supabase PostgreSQL is the application database
+
+The deployed application uses PostgreSQL hosted by Supabase. `DATABASE_URL`
+selects the PostgreSQL connection, and `psycopg2` provides the Python driver.
+The application does **not** create, migrate, or seed the database schema at
+startup. The schema is created and maintained manually in Supabase.
+
+This separation is intentional:
+
+- Supabase owns the database schema and persistent application data.
+- `app.py` owns application logic and executes normal `SELECT`, `INSERT`,
+  `UPDATE`, and `DELETE` queries.
+- A deployment/restart of Render never recreates or resets the database.
+- Schema changes are explicit SQL changes made in Supabase before the
+  corresponding application code is deployed.
+
+The code still contains a small compatibility layer around database cursors
+so route code can use one query style. It handles PostgreSQL parameter
+placeholders and `RETURNING id` behavior where needed. It does not create
+any tables.
+
+### 4b. Schema
+
+The Supabase `public` schema contains these seven application tables:
+
 ```
 users            restaurants          menu_items
-──────           ──────────           ──────────
+------           -----------          ----------
 id               id                   id
-name             user_id  ──► users   restaurant_id ──► restaurants
+name             user_id -> users    restaurant_id -> restaurants
 email            name                 name
-password_hash    type (cafe/mess)     price
+password_hash    type (cafe/mess)    price
 role             location             category
 created_at       description          veg
                  is_open              available
@@ -85,19 +113,19 @@ created_at       description          veg
                                       is_special
 
 orders                        order_items          reviews
-──────                        ───────────          ───────
+------                        -----------          -------
 id                             id                    id
-order_number (per-day/rest.)   order_id ──► orders    order_id ──► orders (unique)
-customer_id ──► users (null    menu_item_id           customer_id ──► users
-  for walk-ins)                name                   restaurant_id ──► restaurants
-restaurant_id ──► restaurants  price                  rating (1-5)
-order_type                     qty                    comment
-status                                                created_at
+order_number (per-day/rest.)   order_id -> orders    order_id -> orders (unique)
+customer_id -> users (null     menu_item_id         customer_id -> users
+  for walk-ins)                name                  restaurant_id -> restaurants
+restaurant_id -> restaurants   price                 rating (1-5)
+order_type                     qty                   comment
+status                                               created_at
 total
 delivery_charge                sessions
-delivery_address               ───────
+delivery_address               --------
 payment_status                 token (PK)
-razorpay_order_id              user_id ──► users
+razorpay_order_id              user_id -> users
 razorpay_payment_id            created_at
 scheduled_for
 note
@@ -106,15 +134,39 @@ created_at / updated_at
 
 Key choices:
 - **`order_type` and `status` are validated in Python, not SQL `CHECK`
-  constraints.** Adding `'delivery'` or `'scheduled'` as new valid values
-  during this project's life never required a database migration — see
-  `VALID_ORDER_TYPES` / `VALID_STATUSES` in `app.py`.
-- **`customer_id` is nullable** specifically to support walk-in/offline
-  billing (FR17), which has no customer account behind it.
-- **`day_of_week` is nullable** on `menu_items`: `NULL` means "shown every
-  day" (used by cafes, and by messes before they turn weekly menu on).
-  0–6 (Mon–Sun) is only meaningful once the owning restaurant's
-  `weekly_menu_enabled` flag is on.
+  constraints.**
+- **`customer_id` is nullable** to support walk-in/offline billing.
+- **`day_of_week` is nullable** on `menu_items`; `NULL` means the item is not
+  restricted to a specific weekday.
+- **The schema is external to the application.** `app.py` must not contain
+  `CREATE TABLE`, automatic migration, or automatic demo-data seeding logic.
+- **Foreign keys and uniqueness constraints live in Supabase**, where they
+  remain in force independently of the Render application process.
+
+## 4c. Data persistence and ownership
+
+```
+Browser
+   |
+   v
+Render: backend/app.py
+   |
+   | DATABASE_URL
+   v
+Supabase PostgreSQL
+   |
+   +-- users
+   +-- restaurants
+   +-- menu_items
+   +-- orders
+   +-- order_items
+   +-- reviews
+   +-- sessions
+```
+
+Render's local filesystem is **not** the source of truth for application
+data. Uploaded images are stored by Cloudinary and their URLs are stored in
+PostgreSQL.
 
 ## 5. Design decisions & why
 
@@ -122,12 +174,17 @@ Key choices:
 The brief was "runs anywhere for free, and a student can explain every
 line." Every extra dependency is something that can fail to install on a
 grading machine, or something the student didn't write and can't explain
-in a viva. `http.server` + `sqlite3` cover everything this app needs.
+in a viva. `http.server` covers the whole web layer with zero installs.
+The database dependency is `psycopg2-binary`, installed from
+`backend/requirements.txt`. It is a single pre-built-wheel dependency, not a
+web framework.
 
-**Why SQLite instead of Postgres/MySQL?**
-One file, zero setup, trivial to reset (`rm campus_eats.db`). The
-trade-off — no persistence on Render's free tier (no persistent disk) — is
-accepted and documented (see DEPLOY.md), not hidden.
+**Why Supabase PostgreSQL as the database?**
+The deployed application needs persistent storage across Render restarts and
+redeployments. Supabase provides PostgreSQL as the durable source of truth.
+Keeping schema creation outside `app.py` also makes the database lifecycle
+explicit: the schema is created once in Supabase and changed deliberately via
+SQL, rather than being silently recreated by application startup.
 
 **Why polling instead of WebSockets for "live" order updates?**
 At campus scale (a handful of cafes, a few hundred students), a browser tab
@@ -163,9 +220,10 @@ protect and one less piece of crypto code in the project.
 GitHub repo ──push──► Render (builds & runs backend/app.py)
                           │
                           ├── serves frontend/ as static files (same process)
-                          ├── SQLite file lives in the container's ephemeral
-                          │   disk — reset on restart (no persistent disk on
-                          │   the free tier; see DEPLOY.md)
+                          ├── connects to Supabase PostgreSQL via DATABASE_URL
+                          │   (required for the deployed application)
+                          ├── reads/writes the manually created Supabase schema
+                          │   without creating or seeding tables
                           └── outbound calls to Razorpay / Cloudinary APIs
                               when their env vars are set
 ```

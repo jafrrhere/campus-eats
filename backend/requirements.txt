@@ -1,3 +1,9 @@
-# Intentionally empty — the backend only uses Python's standard library.
-# This file exists so Render's default build command (pip install -r requirements.txt)
-# has something to find instead of failing.
+# The app itself only needs the Python standard library — this file exists
+# so Render's build step (pip install -r requirements.txt) has something to
+# run instead of failing, and to provide the optional Postgres driver below.
+#
+# psycopg2-binary is only actually imported/used if DATABASE_URL is set
+# (i.e. you're using Supabase/another Postgres host instead of the default
+# local SQLite file). It's a pre-built wheel, so this install step stays
+# fast and needs no system build tools.
+psycopg2-binary

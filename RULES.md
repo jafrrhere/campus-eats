@@ -4,6 +4,22 @@ Precise rules encoded in `backend/app.py`, gathered in one place so they
 don't have to be reverse-engineered from the code (or re-explained from
 memory in a viva). Each section names the enforcing function(s).
 
+## 0. Database ownership and schema rules
+
+- The production database is **Supabase PostgreSQL**.
+- The seven application tables (`users`, `restaurants`, `menu_items`, `orders`,
+  `order_items`, `reviews`, `sessions`) are created and maintained manually in
+  Supabase.
+- `backend/app.py` must not create tables at startup. There is no automatic
+  schema creation or demo-data seeding in the production application.
+- If a schema change is required, update the Supabase schema first using SQL,
+  then deploy the application code that depends on it.
+- `DATABASE_URL` is the connection boundary between the application and
+  Supabase. Secrets must be supplied through local `.env` files or deployment
+  environment variables, never committed to source control.
+- Render's local filesystem is not persistent application storage. Database
+  records belong in Supabase; uploaded image files belong in Cloudinary.
+
 ## 1. Roles & permissions
 
 | Action | Student/Teacher | Restaurant |

@@ -7,21 +7,57 @@ needs. (Railway removed its free tier in 2023 — it's trial-credits-only now.
 Most other "free" Python hosts are static-site-only or require a WSGI
 framework.)
 
-## The one thing to know before you deploy
+## Storage: use Supabase (Postgres), not Render's local disk
 
-Render's **free** web services don't include a persistent disk. Your SQLite
-database file lives fine while the service is running, but:
+Render's **free** web services have no persistent disk at all — not
+expensive, just not offered on the free tier. Anything written to the
+local filesystem (like a SQLite file) gets wiped on every restart, and free
+services restart often (they spin down after 15 minutes of no traffic).
+Render's own free Postgres isn't a fix either — it auto-deletes 30 days
+after creation.
 
-- Free services **spin down after 15 minutes of no traffic**, and the next
-  request wakes it back up (~30–60 seconds delay).
-- Data can reset back to the seeded demo state on restart/redeploy, since
-  there's no persistent disk to hold `campus_eats.db` between them.
+**The app is already built to use a real Postgres database instead when
+you give it one** — nothing else changes. [Supabase](https://supabase.com)
+is a genuinely free way to get that: a real Postgres database that never
+gets forcibly deleted (it only *pauses* after 7 days with zero traffic —
+one click in the dashboard un-pauses it, with all data intact).
 
-**For a college project demo, this is usually fine** — the app always comes
-back up with working seeded data, so it's never "broken," and if you're
-demoing live, place your orders during the live session. If you need orders
-to genuinely persist long-term (e.g. it's graded by evaluators poking at it
-over several days), see **"If you need real persistence"** at the bottom.
+### Getting your Supabase connection string
+
+1. In your Supabase project → **Connect** (top of the dashboard) or
+   **Project Settings → Database**.
+2. Look for the **Connection string** section, **URI** tab. Copy it — it
+   looks like:
+   ```
+   postgresql://postgres.xxxxxxxxxxxx:[YOUR-PASSWORD]@aws-0-xx-xxxx-1.pooler.supabase.com:6543/postgres
+   ```
+3. Replace `[YOUR-PASSWORD]` with your actual database password (the one
+   you set when creating the project — reset it under **Database →
+   Settings** if you don't remember it).
+4. Prefer the **pooled/transaction-mode connection** (usually port `6543`,
+   labeled "Transaction pooler" or similar in the dashboard) over the
+   direct connection (`5432`) if you're offered a choice — it holds up
+   better against a server that opens a fresh connection per request, which
+   is how this app is written.
+
+That full string is your `DATABASE_URL`.
+
+### Using it locally
+
+Add it to `backend/.env` (see `backend/.env.example`):
+```
+DATABASE_URL=postgresql://postgres.xxxx:yourpassword@aws-0-xx-xxxx-1.pooler.supabase.com:6543/postgres
+```
+Run `python3 app.py` as normal — the startup log will tell you which
+database it connected to. Leave `DATABASE_URL` blank (or delete the line)
+to fall back to the local SQLite file instead, e.g. for a quick offline
+test — nothing else about the app changes either way.
+
+### Using it on Render
+
+Same variable, entered directly in Render's dashboard (see below) rather
+than committed anywhere — never paste your real connection string into a
+file you `git add`.
 
 ## Steps
 
@@ -47,48 +83,43 @@ over several days), see **"If you need real persistence"** at the bottom.
 4. Fill in:
    - **Root Directory:** `backend`
    - **Runtime:** Python 3
-   - **Build Command:** (leave blank, or `echo "no build needed"`) — there's
-     nothing to install since the app only uses the standard library.
+   - **Build Command:** `pip install -r requirements.txt`
    - **Start Command:** `python3 app.py`
    - **Instance Type:** Free
 
    (If Render offers "Deploy from Blueprint" instead, it'll pick all of this
    up automatically from `render.yaml` in the repo root.)
 
-5. Click **Deploy**. After the build finishes you'll get a URL like
+5. Before or right after your first deploy, add your environment
+   variables — your service → **Environment** tab → **Add Environment
+   Variable**, one row per key:
+   - `DATABASE_URL` — your Supabase connection string (see above). Without
+     this, the app still runs, just back on the local SQLite file that
+     Render will reset on its own.
+   - `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` — optional, for payments.
+   - `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_UPLOAD_PRESET` — optional, for
+     photo uploads.
+   - `DELIVERY_CHARGE` — optional, defaults to 25.
+
+   **Save Changes** — Render redeploys automatically.
+
+6. After the build finishes you'll get a URL like
    `https://campus-eats-xxxx.onrender.com` — that's your live site, with
    HTTPS included automatically. Share that link for the demo/submission.
 
-That's it — no environment variables to set. The app already reads the
-`PORT` Render assigns automatically (falls back to 8000 for local runs).
+The app already reads the `PORT` Render assigns automatically (falls back
+to 8000 for local runs) — nothing to configure there.
 
-## Turning on payments / image uploads on the live site
+## What still resets on Render's free tier, and what doesn't, now
 
-Your local `backend/.env` file **never reaches Render** — it's excluded by
-`.gitignore`, so it isn't part of what you `git push`. That's intentional:
-Render gets its own copy of each variable, entered directly in its
-dashboard, which is the standard place for secrets to live for a deployed
-app (never in the repo, not even a gitignored file that could theoretically
-be uploaded some other way by mistake).
-
-To turn on Razorpay/Cloudinary on the live site: your Render service →
-**Environment** tab → **Add Environment Variable**, one row per key
-(`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `CLOUDINARY_CLOUD_NAME`,
-`CLOUDINARY_UPLOAD_PRESET`, and optionally `DELIVERY_CHARGE`) → **Save
-Changes**. Render redeploys automatically once you save. Full instructions
-for getting each value for free are in `README.md`.
-
-## If you need real persistence
-
-Two options, roughly in order of effort:
-
-- **Add a Render persistent disk** ($0.25/GB/month — cheapest is well under
-  $1/month for a SQLite file this size) under your service's **Disks** tab,
-  mounted at `backend/`. This is the smallest change: nothing in the code
-  needs to move.
-- **Migrate to Render's free PostgreSQL** instead of SQLite. This is more
-  work (swapping `sqlite3` calls for a Postgres driver) but Render's free
-  Postgres persists for 30 days at a time and is meant for exactly this. Ask
-  me if you want help making that change — it's a bounded, mechanical
-  rewrite of the `get_db()`/query layer in `app.py`, the rest of the app
-  doesn't need to change.
+- **Your data (users, orders, menus, reviews) — persists.** It lives in
+  Supabase now, not in the Render container, so a Render restart/redeploy/
+  spin-down no longer touches it.
+- **Uploaded photos — already persisted**, and always were: they live on
+  Cloudinary, not on Render, regardless of the database question. (What
+  used to "lose" photos was really the database forgetting which URL
+  belonged to which item — fixed by the same database move above.)
+- **The Render service itself still spins down after 15 minutes idle**,
+  with the usual ~30–60 second wake-up delay on the next request. That's
+  a Render free-tier behavior independent of storage, and still the
+  tradeoff you're making for $0/month compute.

@@ -7,12 +7,12 @@ menu and incoming orders from their own dashboard.
 
 ## Why it's built this way
 
-The whole thing runs with **zero installs** — no `pip install`, no
-`npm install`. The backend uses only Python's standard library
-(`http.server`, `sqlite3`, `hashlib`, `json`), and the frontend is plain
-HTML/CSS/JS. That means:
+The frontend is plain HTML/CSS/JS and has no npm build step. The backend uses
+Python's standard library for the HTTP/API layer and `psycopg2-binary` for
+the production PostgreSQL connection to Supabase. That means:
 
-- It runs on any lab machine with Python 3 already on it.
+- It runs on a machine with Python 3 and the dependencies in
+`backend/requirements.txt` installed.
 - There's nothing to explain away in a viva about "why does this need the
   internet to even start."
 - The code is short enough to read end to end and explain in a review.
@@ -26,7 +26,9 @@ mainly be swapping the `backend/app.py` routing layer.
 ```
 campus-eats/
 ├── backend/
-│   └── app.py          # HTTP server, REST API, SQLite schema + queries
+│   ├── app.py          # HTTP server, REST API, database queries
+│   ├── requirements.txt # Python dependency for PostgreSQL/Supabase
+│   └── .env.example    # environment-variable template
 ├── frontend/
 │   ├── index.html       # Login / signup (customer + restaurant)
 │   ├── customer.html     # Browse restaurants, order, track orders
@@ -46,12 +48,16 @@ python3 app.py
 Then open **http://localhost:8000** in a browser. That's it — the server
 serves both the API (under `/api/...`) and the frontend files.
 
-A SQLite database file `backend/campus_eats.db` is created automatically on
-first run, seeded with 3 demo campus outlets and a few accounts so there's
-something to click through immediately. Delete that file to reset to a blank
-seeded state.
+The production application uses **Supabase PostgreSQL**. The database schema
+is created and managed manually in Supabase; `app.py` does **not** create
+tables, run schema migrations, or seed demo data.
 
-### Demo accounts (password: `password123`)
+For local development, set `DATABASE_URL` in `backend/.env` to the same
+Supabase PostgreSQL connection string used by the deployment and install the
+backend dependency with `pip install -r backend/requirements.txt`. The app
+expects the required tables to already exist in Supabase.
+
+### Demo accounts (if present in your Supabase database)
 
 | Role | Email |
 |---|---|
@@ -129,8 +135,7 @@ The API enforces valid transitions server-side (`STATUS_TRANSITIONS` in
   (needed because Render's free tier has no persistent disk to save
   uploaded files to directly).
 
-None of these need code changes to turn on — they're controlled entirely by
-environment variables (see below). Leave any of them unset and that feature
+These features are controlled by environment variables (see below). Leave any of them unset and that feature
 just quietly stays off; the app still works.
 
 ### Environment variables
@@ -192,13 +197,13 @@ anything in `.env`, if both happen to be set.
 → Add Environment Variable, one per row → Save. Render redeploys
 automatically after you save.
 
-### Important: reset your database after this update
+### Database schema management
 
-This update changed the database schema (new columns/tables for delivery,
-payments, reviews, images). **Delete your local `backend/campus_eats.db`**
-before running again, so it re-seeds cleanly — an old file from before this
-update will be missing the new columns and cause errors. On Render this
-happens automatically since the free tier has no persistent disk anyway.
+The seven application tables are created manually in Supabase. `app.py` does
+not create tables or seed records. If the schema changes, apply the required
+SQL change in Supabase first, then deploy the matching application code. Do
+not delete or recreate the production database as part of an application
+restart or deployment.
 
 ## v2 additions: delivery, payments, ratings, images
 

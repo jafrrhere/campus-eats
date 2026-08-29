@@ -18,9 +18,16 @@ Run:
     python3 app.py
     -> open http://localhost:8000 in your browser
 
-Data is stored in backend/campus_eats.db (SQLite). This update changes the
-schema again (weekly menus, specials, walk-in billing, order numbers,
-scheduling) — delete that file to get a clean re-seeded database.
+Storage: uses SQLite (backend/campus_eats.db) by default — zero setup,
+but on Render's free tier that file gets wiped on every restart, since
+free web services have no persistent disk. Set the DATABASE_URL
+environment variable to a Postgres connection string (e.g. from a free
+Supabase project) to use that instead — nothing else about the app
+changes. See DEPLOY.md for exactly how to set this up.
+
+This update changes the schema again (weekly menus, specials, walk-in
+billing, order numbers, scheduling) — delete campus_eats.db (if using
+SQLite) to get a clean re-seeded database.
 See RULES.md for the business rules encoded in this file, and
 ARCHITECTURE.md for how the pieces fit together.
 """
@@ -73,6 +80,17 @@ load_dotenv(os.path.join(BACKEND_DIR, ".env"))
 DB_PATH = os.path.join(BACKEND_DIR, "campus_eats.db")
 FRONTEND_DIR = os.path.abspath(os.path.join(BACKEND_DIR, "..", "frontend"))
 
+# If DATABASE_URL is set (a Postgres connection string, e.g. from Supabase),
+# use that instead of the local SQLite file — this is what makes data survive
+# a Render restart. Leave it unset for local dev and nothing changes: the app
+# still runs with zero installs, using SQLite, exactly as before.
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+USE_POSTGRES = bool(DATABASE_URL)
+
+if USE_POSTGRES:
+    import psycopg2
+    import psycopg2.extras
+
 VALID_CUSTOMER_ROLES = ("student", "teacher")
 VALID_ORDER_TYPES = ("dine_in", "takeaway", "delivery", "walk_in")
 VALID_STATUSES = ("scheduled", "placed", "accepted", "preparing", "ready", "completed", "cancelled")
@@ -107,11 +125,87 @@ except ValueError:
 # DB helpers
 # --------------------------------------------------------------------------
 
+# Tables with a serial/autoincrement integer "id" primary key — used to know
+# which INSERTs can safely get an auto-appended "RETURNING id" under Postgres
+# (sessions' primary key is "token", not "id", so it's deliberately excluded).
+_TABLES_WITH_SERIAL_ID = {"users", "restaurants", "menu_items", "orders", "order_items", "reviews"}
+_INSERT_TABLE_RE = re.compile(r"^\s*INSERT INTO\s+(\w+)", re.IGNORECASE)
+
+
+class CompatCursor:
+    """Wraps a raw sqlite3/psycopg2 cursor so every route in this file can use
+    the same code — conn.execute(sql_with_question_marks, params), then
+    .fetchone()/.fetchall()/.lastrowid — regardless of which database is
+    behind it. See ARCHITECTURE.md for why this exists instead of writing
+    every route twice."""
+
+    def __init__(self, raw, use_pg):
+        self._raw = raw
+        self._pg = use_pg
+        self.lastrowid = None
+
+    def execute(self, sql, params=()):
+        if self._pg:
+            pg_sql = sql.replace("?", "%s")
+            match = _INSERT_TABLE_RE.match(pg_sql)
+            if match and match.group(1).lower() in _TABLES_WITH_SERIAL_ID and "RETURNING" not in pg_sql.upper():
+                pg_sql = pg_sql.rstrip().rstrip(";") + " RETURNING id"
+                self._raw.execute(pg_sql, params)
+                row = self._raw.fetchone()
+                self.lastrowid = row["id"] if row else None
+            else:
+                self._raw.execute(pg_sql, params)
+        else:
+            self._raw.execute(sql, params)
+            self.lastrowid = self._raw.lastrowid
+        return self
+
+    def fetchone(self):
+        return self._raw.fetchone()
+
+    def fetchall(self):
+        return self._raw.fetchall()
+
+    @property
+    def rowcount(self):
+        return self._raw.rowcount
+
+
+class CompatConnection:
+    def __init__(self, raw, use_pg):
+        self._raw = raw
+        self._pg = use_pg
+
+    def execute(self, sql, params=()):
+        return CompatCursor(self._raw.cursor(), self._pg).execute(sql, params)
+
+    def executescript(self, script):
+        cur = self._raw.cursor()
+        if self._pg:
+            cur.execute(script)  # a semicolon-separated DDL block runs fine in one call
+        else:
+            cur.executescript(script)
+        return cur
+
+    def cursor(self):
+        return CompatCursor(self._raw.cursor(), self._pg)
+
+    def commit(self):
+        self._raw.commit()
+
+    def close(self):
+        self._raw.close()
+
+
 def get_db():
+    if USE_POSTGRES:
+        raw = psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+        raw.autocommit = False
+        return CompatConnection(raw, True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    return CompatConnection(conn, False)
 
 
 def now_dt():
@@ -128,12 +222,12 @@ def today_weekday():
 
 
 def init_db():
-    fresh = not os.path.exists(DB_PATH)
     conn = get_db()
+    pk = "SERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
     conn.executescript(
-        """
+        f"""
         CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             name TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
@@ -144,7 +238,7 @@ def init_db():
         -- 'type' is cafe/mess; weekly_menu_enabled only ever gets set for messes
         -- (enforced in the route, not the schema, so it stays simple to change later).
         CREATE TABLE IF NOT EXISTS restaurants (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             user_id INTEGER NOT NULL UNIQUE REFERENCES users(id),
             name TEXT NOT NULL,
             type TEXT NOT NULL CHECK(type IN ('cafe','mess')),
@@ -158,7 +252,7 @@ def init_db():
         -- day_of_week: NULL = shown every day. 0-6 (Mon-Sun) = only shown on that
         -- day, used when the owning restaurant has weekly_menu_enabled = 1.
         CREATE TABLE IF NOT EXISTS menu_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
             name TEXT NOT NULL,
             price REAL NOT NULL,
@@ -176,7 +270,7 @@ def init_db():
         -- customer_id is nullable to support walk-in/offline billing, which
         -- has no linked customer account.
         CREATE TABLE IF NOT EXISTS orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             order_number INTEGER NOT NULL,
             customer_id INTEGER REFERENCES users(id),
             restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
@@ -195,7 +289,7 @@ def init_db():
         );
 
         CREATE TABLE IF NOT EXISTS order_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             order_id INTEGER NOT NULL REFERENCES orders(id),
             menu_item_id INTEGER,
             name TEXT NOT NULL,
@@ -204,7 +298,7 @@ def init_db():
         );
 
         CREATE TABLE IF NOT EXISTS reviews (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id),
             customer_id INTEGER NOT NULL REFERENCES users(id),
             restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
@@ -222,7 +316,12 @@ def init_db():
     )
     conn.commit()
 
-    if fresh:
+    # "Fresh" = no users yet, regardless of which database this is. Works the
+    # same way whether this is a brand-new SQLite file or a brand-new (or
+    # freshly-cleared) Postgres database — no filesystem check needed, which
+    # matters since a Postgres database has no local file to check for.
+    row = conn.execute("SELECT COUNT(*) c FROM users").fetchone()
+    if row["c"] == 0:
         seed_demo_data(conn)
 
     conn.close()
@@ -444,7 +543,10 @@ def restaurant_rating_summary(conn, restaurant_id):
         "SELECT COUNT(*) AS c, AVG(rating) AS a FROM reviews WHERE restaurant_id = ?", (restaurant_id,)
     ).fetchone()
     count = row["c"] or 0
-    avg = round(row["a"], 1) if row["a"] is not None else None
+    # AVG() over an integer column returns a Decimal under Postgres (vs. a plain
+    # float under SQLite) — Decimal isn't JSON-serializable, so it's converted
+    # to float explicitly here before rounding, regardless of which DB is in use.
+    avg = round(float(row["a"]), 1) if row["a"] is not None else None
     return avg, count
 
 
@@ -1301,7 +1403,6 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def main():
-    init_db()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Campus Eats server running at http://localhost:{PORT}")
     print(f"Database file: {DB_PATH}")

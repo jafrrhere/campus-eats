@@ -72,12 +72,17 @@ version (see §6, Out of Scope).
 - NFR1: **Zero-cost to run.** No paid service is required for the core app.
   Optional integrations (payments, images) must have a genuinely free tier
   and degrade gracefully (app still works) when not configured.
-- NFR2: **No required pip/npm installs** for the backend — Python standard
-  library only — so it runs on a bare lab machine or a free host without a
-  dependency-install step that can fail.
-- NFR3: Runs on a free hosting tier (Render) with no persistent disk — the
-  app must not assume its SQLite file survives a restart.
-- NFR4: Understandable/explainable by the student who owns this project —
+- NFR2: **No npm install/build step** is required for the frontend. The backend
+  uses the Python standard library for its web layer and requires
+  `psycopg2-binary` for the Supabase PostgreSQL connection, installed from
+  `backend/requirements.txt`.
+- NFR3: Runs on a free hosting tier (Render) with no persistent disk. Persistent
+  application data must live in Supabase PostgreSQL, not in the Render
+  filesystem.
+- NFR4: The database schema is managed explicitly in Supabase. `app.py` must
+  not create tables, run schema migrations automatically, or seed demo data
+  during startup.
+- NFR5: Understandable/explainable by the student who owns this project —
   favor a small number of plain files over a sprawling framework-generated
   structure.
 
